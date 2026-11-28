@@ -1,0 +1,2204 @@
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <Foundation/Foundation.h>
+#import <MediaPlayer/MediaPlayer.h>
+#import <QuartzCore/QuartzCore.h>
+#import <UIKit/UIKit.h>
+
+#import <dlfcn.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import <substrate.h>
+
+#import "Shared/AMCFConstants.h"
+#import "Shared/AMCFCrossfadeEngine.h"
+
+// MARK: - Private Runtime Declarations
+
+@interface AVQueuePlayer (AMCFPrivate)
+- (BOOL)supportsAdvanceTimeForOverlappedPlayback;
+- (void)setSupportsAdvanceTimeForOverlappedPlayback:(BOOL)supports;
+- (void)_setSupportsAdvanceTimeForOverlappedPlayback:(BOOL)supports;
+- (void)mpc_setSupportsAdvanceTimeForOverlappedPlayback:(BOOL)supports;
+- (BOOL)canOverlapPlaybackFromPlayerItem:(AVPlayerItem *)fromItem toPlayerItem:(AVPlayerItem *)toItem;
+@end
+
+@interface AVPlayer (AMCFAudioSession)
+- (nullable id)audioSession;
+- (void)setAudioSession:(nullable id)session;
+@end
+
+@interface AVPlayerItem (AMCFPrivate)
+- (CMTime)advanceTimeForOverlappedPlayback;
+- (void)setAdvanceTimeForOverlappedPlayback:(CMTime)advanceTime;
+- (BOOL)advanceTimeForOverlappedPlaybackWasSet;
+@end
+
+@interface AVMutableAudioMixInputParameters (AMCFPrivate)
+- (void)setVolumeRampFromStartVolume:(float)startVolume
+                         toEndVolume:(float)endVolume
+                           timeRange:(CMTimeRange)timeRange
+                            rampMode:(NSInteger)rampMode;
+- (void)_setVolumeRampFromStartVolume:(float)startVolume
+                          toEndVolume:(float)endVolume
+                            timeRange:(CMTimeRange)timeRange
+                             rampMode:(NSInteger)rampMode;
+@end
+
+@interface MPAVItem : NSObject
+@property (nonatomic, readonly, nullable) AVPlayerItem *playerItem;
+@property (nonatomic, readonly, copy, nullable) NSString *mainTitle;
+@property (nonatomic, readonly, copy, nullable) NSString *artist;
+@property (nonatomic, readonly, copy, nullable) NSString *album;
+@property (nonatomic, readonly) long long albumStoreID;
+@property (nonatomic, readonly) unsigned long long albumPersistentID;
+@property (nonatomic, readonly, copy, nullable) NSString *cloudAlbumID;
+@property (nonatomic, readonly) NSUInteger albumTrackNumber;
+@property (nonatomic, readonly) NSUInteger discNumber;
+@property (nonatomic, readonly) double durationIfAvailable;
+@property (nonatomic, readonly) double durationInSeconds;
+@property (nonatomic, readonly) BOOL durationIsValid;
+@property (nonatomic, readonly) id modelGenericObject;
+@end
+
+@interface MPPlaybackUserDefaults : NSObject
+- (MPShuffleType)musicShuffleType;
+- (MPRepeatType)musicRepeatType;
+@end
+
+// MARK: - State Models
+
+@interface AMCFItemState : NSObject
+@property (nonatomic, assign) double introFadeDuration;
+@property (nonatomic, assign) BOOL introFadeCleared;
+@property (nonatomic, assign) double outroFadeDuration;
+@property (nonatomic, assign) double maxReachedTime;
+@property (nonatomic, assign) BOOL tweakManagedAudioMix;
+@property (nonatomic, assign) BOOL tweakManagedForwardEndTime;
+@property (nonatomic, assign) BOOL hasScheduledAdvance;
+@property (nonatomic, assign) double scheduledAdvanceSeconds;
+@property (nonatomic, assign) BOOL tailPrewarmAttempted;
+@property (nonatomic, assign) BOOL tailPrewarmInFlight;
+@property (nonatomic, assign) BOOL tailPrewarmReady;
+@property (nonatomic, assign) BOOL tailPrestarted;
+@property (nonatomic, assign) BOOL tailPrewarmFailed;
+@property (nonatomic, strong, nullable) AMCFTrackInfo *cachedTrackInfo;
+@property (nonatomic, assign) double cachedTrackDuration;
+@property (nonatomic, assign) BOOL trackInfoDirty;
+@property (nonatomic, copy, nullable) NSString *appliedSignature;
+@end
+
+@implementation AMCFItemState
+@end
+
+@interface AMCFPlayerState : NSObject
+@property (nonatomic, assign) BOOL isMusicAudioPlayer;
+@property (nonatomic, assign) BOOL isOverlapping;
+@property (nonatomic, assign) BOOL expectingEarlyAdvance;
+@property (nonatomic, assign) CFTimeInterval earlyAdvanceArmedAt;
+@property (nonatomic, assign) double armedSwitchSeconds;
+@property (nonatomic, assign) NSInteger manualAdvanceDepth;
+@property (nonatomic, weak, nullable) AVPlayerItem *activeOutgoingItem;
+@property (nonatomic, weak, nullable) AVPlayerItem *activeIncomingItem;
+@property (nonatomic, weak, nullable) AVPlayerItem *lastCurrentItem;
+@end
+
+@implementation AMCFPlayerState
+@end
+
+@interface AMCFLyricBoundsEntry : NSObject
+@property (nonatomic, assign) double firstLyricStart;
+@property (nonatomic, assign) double lastLyricEnd;
+@end
+
+@implementation AMCFLyricBoundsEntry
+@end
+
+// MARK: - Coordinator
+
+static const void *kAMCFItemStateKey = &kAMCFItemStateKey;
+static const void *kAMCFPlayerStateKey = &kAMCFPlayerStateKey;
+
+static NSString *AMCFOverlappedWillBeginName = @"AVPlayerItemOverlappedPlaybackWillBeginNotification";
+static NSString *AMCFOverlappedDidCompleteName = @"AVPlayerItemOverlappedPlaybackDidCompleteNotification";
+
+static BOOL AMCFIsItemStreaming(AVPlayerItem *item) {
+    AVAsset *asset = item.asset;
+    if (asset && [asset respondsToSelector:@selector(_isStreaming)]) {
+        return ((BOOL (*)(id, SEL))objc_msgSend)(asset, @selector(_isStreaming));
+    }
+    return NO;
+}
+
+static double AMCFLoadedBufferDuration(AVPlayerItem *item) {
+    if (!item) {
+        return 0.0;
+    }
+    double maxEnd = 0.0;
+    for (NSValue *val in item.loadedTimeRanges) {
+        CMTimeRange range = [val CMTimeRangeValue];
+        if (CMTIME_IS_NUMERIC(range.start) && CMTIME_IS_NUMERIC(range.duration)) {
+            double end = CMTimeGetSeconds(CMTimeRangeGetEnd(range));
+            if (isfinite(end) && end > maxEnd) {
+                maxEnd = end;
+            }
+        }
+    }
+    return maxEnd;
+}
+
+static NSString *AMCFAudioFormatTag(AVPlayerItem *item) {
+    AVAsset *asset = item.asset;
+    if (!asset) {
+        return @"none";
+    }
+    if ([asset statusOfValueForKey:@"tracks" error:NULL] != AVKeyValueStatusLoaded) {
+        return @"unloaded";
+    }
+    for (AVAssetTrack *track in asset.tracks) {
+        if ([track.mediaType isEqualToString:AVMediaTypeAudio]) {
+            id desc = track.formatDescriptions.firstObject;
+            if (desc) {
+                FourCharCode code = CMFormatDescriptionGetMediaSubType((__bridge CMFormatDescriptionRef)desc);
+                char chars[5];
+                chars[0] = (char)((code >> 24) & 0xFF);
+                chars[1] = (char)((code >> 16) & 0xFF);
+                chars[2] = (char)((code >> 8) & 0xFF);
+                chars[3] = (char)(code & 0xFF);
+                chars[4] = '\0';
+                for (int i = 0; i < 4; i++) {
+                    if (chars[i] < 0x20 || chars[i] > 0x7E) {
+                        chars[i] = '.';
+                    }
+                }
+                return [NSString stringWithUTF8String:chars] ?: @"unkn";
+            }
+        }
+    }
+    return @"none";
+}
+
+static void AMCFResolveNotificationNames(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        CFStringRef *willBegin = (CFStringRef *)dlsym(RTLD_DEFAULT, "AVPlayerItemOverlappedPlaybackWillBeginNotification");
+        if (willBegin && *willBegin) {
+            AMCFOverlappedWillBeginName = (__bridge NSString *)(*willBegin);
+        }
+        CFStringRef *didComplete = (CFStringRef *)dlsym(RTLD_DEFAULT, "AVPlayerItemOverlappedPlaybackDidCompleteNotification");
+        if (didComplete && *didComplete) {
+            AMCFOverlappedDidCompleteName = (__bridge NSString *)(*didComplete);
+        }
+    });
+}
+
+static AMCFItemState *AMCFGetItemState(AVPlayerItem *item) {
+    if (!item) {
+        return nil;
+    }
+    AMCFItemState *state = objc_getAssociatedObject(item, kAMCFItemStateKey);
+    if (!state) {
+        state = [[AMCFItemState alloc] init];
+        objc_setAssociatedObject(item, kAMCFItemStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return state;
+}
+
+static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
+    if (!player) {
+        return nil;
+    }
+    AMCFPlayerState *state = objc_getAssociatedObject(player, kAMCFPlayerStateKey);
+    if (!state) {
+        state = [[AMCFPlayerState alloc] init];
+        objc_setAssociatedObject(player, kAMCFPlayerStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return state;
+}
+
+@interface AMCFCoordinator : NSObject
++ (instancetype)shared;
+- (void)reloadSettings;
+- (void)registerQueuePlayer:(AVQueuePlayer *)player;
+- (void)linkMPAVItem:(id)mpItem toPlayerItem:(nullable AVPlayerItem *)playerItem;
+- (void)recordTTML:(nullable NSString *)ttml;
+- (void)scheduleEvaluateForReason:(NSString *)reason;
+- (void)handleManualAdvanceOnPlayer:(AVQueuePlayer *)player;
+- (void)clearLogsAndSnapshot;
+- (void)writeStatusSnapshotNow;
+@end
+
+@implementation AMCFCoordinator {
+    AMCFSettingsState *_settings;
+    NSHashTable<AVQueuePlayer *> *_players;
+    NSMapTable<AVPlayerItem *, id> *_playerItemToMPItem;
+    NSMutableDictionary<NSString *, AMCFLyricBoundsEntry *> *_lyricCache;
+    NSMutableArray<NSString *> *_lyricCacheOrder;
+    NSLock *_cacheLock;
+    NSMutableArray<NSString *> *_logRing;
+    NSDateFormatter *_logDateFormatter;
+    NSTimer *_heartbeatTimer;
+    BOOL _evaluatePending;
+    BOOL _snapshotFlushPending;
+    CFTimeInterval _lastHeartbeatWallTime;
+
+    NSString *_lastOutgoingTitle;
+    NSString *_lastIncomingTitle;
+    AMCFTransitionPlan *_lastPlan;
+    NSString *_lastDecisionSummary;
+    NSString *_lastLoggedPairKey;
+    double _lastOutgoingDuration;
+    double _lastIncomingDuration;
+    double _lastOutgoingLyricEnd;
+    double _lastIncomingLyricStart;
+    double _lastScheduledAdvanceSeconds;
+    NSString *_lastMechanismSummary;
+
+    dispatch_queue_t _tailQueue;
+    AVPlayer *_tailPlayer;
+    AVPlayerItem *_tailItem;
+    NSTimer *_tailFadeTimer;
+    CFTimeInterval _tailStartTime;
+    double _tailFadeDuration;
+    double _tailSeekStartSeconds;
+    AMCFCurveStyle _tailCurveStyle;
+    BOOL _tailPlaybackActive;
+    BOOL _tailPrestartStarted;
+    BOOL _tailFadeArmed;
+    BOOL _tailDRMBlocked;
+}
+
++ (instancetype)shared {
+    static AMCFCoordinator *instance;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[AMCFCoordinator alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        AMCFResolveNotificationNames();
+        _settings = AMCFLoadSettingsState();
+        _players = [NSHashTable weakObjectsHashTable];
+        _playerItemToMPItem = [NSMapTable weakToWeakObjectsMapTable];
+        _lyricCache = [NSMutableDictionary dictionary];
+        _lyricCacheOrder = [NSMutableArray array];
+        _cacheLock = [[NSLock alloc] init];
+        _logRing = [NSMutableArray array];
+        _logDateFormatter = [[NSDateFormatter alloc] init];
+        _logDateFormatter.dateFormat = @"HH:mm:ss.SSS";
+        _logDateFormatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        _tailQueue = dispatch_queue_create("com.goddancing.amcrossfade.tail", attr);
+
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:self
+               selector:@selector(handleOverlappedWillBegin:)
+                   name:AMCFOverlappedWillBeginName
+                 object:nil];
+        [nc addObserver:self
+               selector:@selector(handleOverlappedDidComplete:)
+                   name:AMCFOverlappedDidCompleteName
+                 object:nil];
+        [nc addObserver:self
+               selector:@selector(handleTimeJumped:)
+                   name:AVPlayerItemTimeJumpedNotification
+                 object:nil];
+        [nc addObserver:self
+               selector:@selector(handleItemDidPlayToEnd:)
+                   name:AVPlayerItemDidPlayToEndTimeNotification
+                 object:nil];
+
+        [self appendLog:[NSString stringWithFormat:@"init enabled=%d mode=%ld manual=%.1fs autoMax=%.1fs autoDefault=%.1fs curve=%ld",
+                         _settings.enabled,
+                         (long)_settings.mode,
+                         _settings.manualSeconds,
+                         _settings.autoMaxSeconds,
+                         _settings.autoDefaultSeconds,
+                         (long)_settings.curveStyle]
+                  force:YES];
+    }
+    return self;
+}
+
+- (void)appendLog:(NSString *)message force:(BOOL)force {
+    if (message.length == 0) {
+        return;
+    }
+    if (!force && !_settings.debugLogging) {
+        return;
+    }
+    [_cacheLock lock];
+    NSString *line = [NSString stringWithFormat:@"[%@] %@", [_logDateFormatter stringFromDate:[NSDate date]], message];
+    [_logRing addObject:line];
+    while (_logRing.count > 120) {
+        [_logRing removeObjectAtIndex:0];
+    }
+    [_cacheLock unlock];
+    if (_settings.debugLogging) {
+        NSLog(@"[AMCrossfade] %@", message);
+    }
+}
+
+- (void)clearLogsAndSnapshot {
+    [_cacheLock lock];
+    [_logRing removeAllObjects];
+    [_cacheLock unlock];
+    _lastLoggedPairKey = nil;
+    [self appendLog:@"=== logs cleared ===" force:YES];
+    [self writeStatusSnapshotNow];
+}
+
+- (void)scheduleStatusSnapshotFlushAfter:(NSTimeInterval)delay {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self scheduleStatusSnapshotFlushAfter:delay];
+        });
+        return;
+    }
+    if (_snapshotFlushPending) {
+        return;
+    }
+    _snapshotFlushPending = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(0.05, delay) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        strongSelf->_snapshotFlushPending = NO;
+        [strongSelf writeStatusSnapshotNow];
+    });
+}
+
+- (void)reloadSettings {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->_settings = AMCFLoadSettingsState();
+        [self appendLog:[NSString stringWithFormat:@"prefs reloaded enabled=%d mode=%ld manual=%.1fs autoMax=%.1fs autoDefault=%.1fs curve=%ld skipAlbum=%d",
+                         self->_settings.enabled,
+                         (long)self->_settings.mode,
+                         self->_settings.manualSeconds,
+                         self->_settings.autoMaxSeconds,
+                         self->_settings.autoDefaultSeconds,
+                         (long)self->_settings.curveStyle,
+                         self->_settings.skipSameAlbumSequential]
+                  force:YES];
+        [self evaluateAllPlayersForReason:@"prefs-changed"];
+        [self writeStatusSnapshotNow];
+    });
+}
+
+- (void)registerQueuePlayer:(AVQueuePlayer *)player {
+    if (![player isKindOfClass:[AVQueuePlayer class]]) {
+        return;
+    }
+    void (^work)(void) = ^{
+        if (![self->_players containsObject:player]) {
+            [self->_players addObject:player];
+            [self appendLog:[NSString stringWithFormat:@"registered AVQueuePlayer %p", player] force:NO];
+        }
+        [self ensureHeartbeatRunning];
+        [self scheduleEvaluateForReason:@"player-register"];
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
+
+- (void)linkMPAVItem:(id)mpItem toPlayerItem:(nullable AVPlayerItem *)playerItem {
+    if (!mpItem || !playerItem || ![playerItem isKindOfClass:[AVPlayerItem class]]) {
+        return;
+    }
+    [_cacheLock lock];
+    [_playerItemToMPItem setObject:mpItem forKey:playerItem];
+    [_cacheLock unlock];
+    AMCFGetItemState(playerItem).trackInfoDirty = YES;
+    [self scheduleEvaluateForReason:@"mpitem-linked"];
+}
+
+- (NSString *)cacheKeyForTitle:(nullable NSString *)title artist:(nullable NSString *)artist {
+    NSString *t = [title isKindOfClass:[NSString class]]
+        ? [[title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString]
+        : @"";
+    if (t.length == 0) {
+        return @"";
+    }
+    NSString *a = [artist isKindOfClass:[NSString class]]
+        ? [[artist stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString]
+        : @"";
+    return [NSString stringWithFormat:@"%@|%@", t, a];
+}
+
+- (void)storeLyricBoundsFirst:(double)firstStart last:(double)lastEnd forKey:(NSString *)key {
+    if (key.length == 0 || lastEnd <= 0.0) {
+        return;
+    }
+    [_cacheLock lock];
+    AMCFLyricBoundsEntry *entry = [[AMCFLyricBoundsEntry alloc] init];
+    entry.firstLyricStart = firstStart;
+    entry.lastLyricEnd = lastEnd;
+    _lyricCache[key] = entry;
+    [_lyricCacheOrder removeObject:key];
+    [_lyricCacheOrder addObject:key];
+    while (_lyricCacheOrder.count > 64) {
+        NSString *evict = _lyricCacheOrder.firstObject;
+        [_lyricCacheOrder removeObjectAtIndex:0];
+        if (evict) {
+            [_lyricCache removeObjectForKey:evict];
+        }
+    }
+    [_cacheLock unlock];
+}
+
+- (nullable AMCFLyricBoundsEntry *)cachedLyricBoundsForTitle:(nullable NSString *)title artist:(nullable NSString *)artist {
+    NSString *key = [self cacheKeyForTitle:title artist:artist];
+    if (key.length == 0) {
+        return nil;
+    }
+    [_cacheLock lock];
+    AMCFLyricBoundsEntry *entry = _lyricCache[key];
+    [_cacheLock unlock];
+    return entry;
+}
+
+- (void)recordTTML:(nullable NSString *)ttml {
+    if (ttml.length == 0) {
+        return;
+    }
+    NSString *ttmlCopy = [ttml copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        double firstStart = -1.0;
+        double lastEnd = -1.0;
+        if (!AMCFExtractLyricBoundsFromTTML(ttmlCopy, &firstStart, &lastEnd)) {
+            return;
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+        NSString *title = nil;
+        NSString *artist = nil;
+
+        AVQueuePlayer *musicPlayer = [self primaryMusicPlayer];
+        AVPlayerItem *current = musicPlayer.currentItem;
+        if (current) {
+            [self->_cacheLock lock];
+            id mpItem = [self->_playerItemToMPItem objectForKey:current];
+            [self->_cacheLock unlock];
+            if (mpItem) {
+                if ([mpItem respondsToSelector:@selector(mainTitle)]) {
+                    title = [mpItem mainTitle];
+                }
+                if ([mpItem respondsToSelector:@selector(artist)]) {
+                    artist = [mpItem artist];
+                }
+            }
+        }
+
+        if (title.length == 0) {
+            NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+            if ([info[MPMediaItemPropertyTitle] isKindOfClass:[NSString class]]) {
+                title = info[MPMediaItemPropertyTitle];
+            }
+            if ([info[MPMediaItemPropertyArtist] isKindOfClass:[NSString class]]) {
+                artist = info[MPMediaItemPropertyArtist];
+            }
+        }
+
+        NSString *key = [self cacheKeyForTitle:title artist:artist];
+        if (key.length > 0) {
+            [self storeLyricBoundsFirst:firstStart last:lastEnd forKey:key];
+            for (AVQueuePlayer *p in [self->_players allObjects]) {
+                for (AVPlayerItem *it in p.items) {
+                    AMCFGetItemState(it).trackInfoDirty = YES;
+                }
+            }
+            [self appendLog:[NSString stringWithFormat:@"ttml bounds key=%@ first=%.2fs last=%.2fs", key, firstStart, lastEnd] force:NO];
+            [self scheduleEvaluateForReason:@"ttml-updated"];
+        }
+        });
+    });
+}
+
+- (void)ensureHeartbeatRunning {
+    if (_heartbeatTimer && _heartbeatTimer.isValid) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    _heartbeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.08
+                                                      repeats:YES
+                                                        block:^(NSTimer *timer) {
+        [weakSelf heartbeatTick];
+    }];
+}
+
+- (void)scheduleEvaluateForReason:(NSString *)reason {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self scheduleEvaluateForReason:reason];
+        });
+        return;
+    }
+    if (_evaluatePending) {
+        return;
+    }
+    _evaluatePending = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->_evaluatePending = NO;
+        [self evaluateAllPlayersForReason:reason];
+    });
+}
+
+- (void)heartbeatTick {
+    CFTimeInterval now = CACurrentMediaTime();
+    double gapMs = (_lastHeartbeatWallTime > 0.0) ? ((now - _lastHeartbeatWallTime) * 1000.0) : 0.0;
+    _lastHeartbeatWallTime = now;
+
+    BOOL anyPlaying = NO;
+    double trackedRem = -999.0;
+    BOOL trackedExpectingAdv = NO;
+    NSArray<AVQueuePlayer *> *players = [_players allObjects];
+    for (AVQueuePlayer *player in players) {
+        if (player.rate > 0.0f && [self isMusicAudioPlayer:player]) {
+            anyPlaying = YES;
+            AVPlayerItem *cur = player.currentItem;
+            if (cur) {
+                AMCFItemState *itemState = AMCFGetItemState(cur);
+                AMCFPlayerState *pState = AMCFGetPlayerState(player);
+                trackedExpectingAdv = pState.expectingEarlyAdvance;
+                double curSec = CMTimeGetSeconds(cur.currentTime);
+                if (isfinite(curSec) && curSec >= 0.0) {
+                    if (_lastOutgoingDuration > 0.0) {
+                        trackedRem = _lastOutgoingDuration - curSec;
+                    }
+                    if (curSec > itemState.maxReachedTime) {
+                        itemState.maxReachedTime = curSec;
+                    }
+                    if (itemState.introFadeDuration > 0.0 && !itemState.introFadeCleared) {
+                        BOOL pastIntro = (curSec >= itemState.introFadeDuration + 0.35);
+                        BOOL scrubbedBackAfterIntro = (itemState.maxReachedTime >= itemState.introFadeDuration + 0.35 && curSec < itemState.introFadeDuration);
+                        if (pastIntro || scrubbedBackAfterIntro) {
+                            itemState.introFadeCleared = YES;
+                            itemState.introFadeDuration = 0.0;
+                            pState.isOverlapping = NO;
+                            [self appendLog:[NSString stringWithFormat:@"cleared intro ramp at %.2fs (past=%d scrub=%d)", curSec, pastIntro, scrubbedBackAfterIntro] force:NO];
+                            [self evaluatePlayer:player reason:@"intro-complete"];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (gapMs > 160.0 && anyPlaying && (_tailPlaybackActive || (trackedRem >= -2.0 && trackedRem <= 18.0))) {
+        [self appendLog:[NSString stringWithFormat:@"MAIN_STALL rem=-%.2fs gap=%.1fms tailActive=%d expectingAdv=%d",
+                         trackedRem, gapMs, _tailPlaybackActive, trackedExpectingAdv]
+                  force:YES];
+        [self scheduleStatusSnapshotFlushAfter:0.6];
+    }
+    if (anyPlaying) {
+        [self evaluateAllPlayersForReason:@"heartbeat"];
+    }
+}
+
+- (BOOL)isMusicAudioPlayer:(AVQueuePlayer *)player {
+    if (![player isKindOfClass:[AVQueuePlayer class]]) {
+        return NO;
+    }
+    if (player.isMuted || player.actionAtItemEnd != AVPlayerActionAtItemEndAdvance) {
+        return NO;
+    }
+
+    AMCFPlayerState *pState = AMCFGetPlayerState(player);
+    AVPlayerItem *first = player.currentItem ?: player.items.firstObject;
+    if (!first) {
+        return pState.isMusicAudioPlayer;
+    }
+
+    CGSize presSize = first.presentationSize;
+    if (presSize.width > 1.0 && presSize.height > 1.0) {
+        pState.isMusicAudioPlayer = NO;
+        return NO;
+    }
+
+    [_cacheLock lock];
+    id mpItem = [_playerItemToMPItem objectForKey:first];
+    [_cacheLock unlock];
+    if (mpItem) {
+        pState.isMusicAudioPlayer = YES;
+        return YES;
+    }
+
+    double dur = [self resolvedDurationForPlayerItem:first mpItem:nil];
+    if (dur >= 12.0) {
+        pState.isMusicAudioPlayer = YES;
+        return YES;
+    }
+    return pState.isMusicAudioPlayer;
+}
+
+- (nullable AVQueuePlayer *)primaryMusicPlayer {
+    for (AVQueuePlayer *player in [_players allObjects]) {
+        if ([self isMusicAudioPlayer:player]) {
+            return player;
+        }
+    }
+    return nil;
+}
+
+- (double)resolvedDurationForPlayerItem:(AVPlayerItem *)item mpItem:(nullable id)mpItem {
+    double dur = 0.0;
+    if (item) {
+        CMTime itemDur = item.duration;
+        if (CMTIME_IS_NUMERIC(itemDur)) {
+            double s = CMTimeGetSeconds(itemDur);
+            if (isfinite(s) && s > 0.0) {
+                dur = s;
+            }
+        }
+        AMCFItemState *itemState = AMCFGetItemState(item);
+        if (!itemState.tweakManagedForwardEndTime) {
+            CMTime fwdEnd = item.forwardPlaybackEndTime;
+            if (CMTIME_IS_NUMERIC(fwdEnd)) {
+                double e = CMTimeGetSeconds(fwdEnd);
+                if (isfinite(e) && e > 0.0 && (dur <= 0.0 || e < dur)) {
+                    dur = e;
+                }
+            }
+        }
+    }
+
+    if (dur <= 0.0 && mpItem) {
+        @try {
+            if ([mpItem respondsToSelector:@selector(durationIfAvailable)]) {
+                double d = [mpItem durationIfAvailable];
+                if (isfinite(d) && d > 0.0) {
+                    dur = d;
+                }
+            } else if ([mpItem respondsToSelector:@selector(durationIsValid)] &&
+                       [mpItem durationIsValid] &&
+                       [mpItem respondsToSelector:@selector(durationInSeconds)]) {
+                double d = [mpItem durationInSeconds];
+                if (isfinite(d) && d > 0.0) {
+                    dur = d;
+                }
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+    return dur;
+}
+
+- (AMCFTrackInfo *)buildTrackInfoForPlayerItem:(AVPlayerItem *)item {
+    AMCFItemState *itemState = AMCFGetItemState(item);
+
+    [_cacheLock lock];
+    id mpItem = [_playerItemToMPItem objectForKey:item];
+    [_cacheLock unlock];
+
+    double liveDuration = [self resolvedDurationForPlayerItem:item mpItem:mpItem];
+    if (itemState.cachedTrackInfo && !itemState.trackInfoDirty &&
+        fabs(liveDuration - itemState.cachedTrackDuration) < 0.5) {
+        if (itemState.cachedTrackInfo.lastLyricEnd > 0.0 ||
+            [self cachedLyricBoundsForTitle:itemState.cachedTrackInfo.title
+                                     artist:itemState.cachedTrackInfo.artist] == nil) {
+            return itemState.cachedTrackInfo;
+        }
+    }
+
+    AMCFTrackInfo *info = [[AMCFTrackInfo alloc] init];
+    info.duration = liveDuration;
+
+    if (mpItem) {
+        @try {
+            if ([mpItem respondsToSelector:@selector(mainTitle)]) {
+                info.title = [mpItem mainTitle];
+            }
+            if ([mpItem respondsToSelector:@selector(artist)]) {
+                info.artist = [mpItem artist];
+            }
+            if ([mpItem respondsToSelector:@selector(album)]) {
+                info.albumTitle = [mpItem album];
+            }
+            if ([mpItem respondsToSelector:@selector(albumTrackNumber)]) {
+                info.trackNumber = (NSInteger)[mpItem albumTrackNumber];
+            }
+            if ([mpItem respondsToSelector:@selector(discNumber)]) {
+                info.discNumber = (NSInteger)[mpItem discNumber];
+            }
+
+            long long albumStoreID = [mpItem respondsToSelector:@selector(albumStoreID)] ? [mpItem albumStoreID] : 0;
+            unsigned long long albumPersistID = [mpItem respondsToSelector:@selector(albumPersistentID)] ? [mpItem albumPersistentID] : 0;
+            NSString *cloudAlbumID = [mpItem respondsToSelector:@selector(cloudAlbumID)] ? [mpItem cloudAlbumID] : nil;
+
+            if (albumStoreID > 0) {
+                info.albumID = [NSString stringWithFormat:@"store:%lld", albumStoreID];
+            } else if ([cloudAlbumID isKindOfClass:[NSString class]] && cloudAlbumID.length > 0) {
+                info.albumID = [NSString stringWithFormat:@"cloud:%@", cloudAlbumID];
+            } else if (albumPersistID > 0) {
+                info.albumID = [NSString stringWithFormat:@"lib:%llu", albumPersistID];
+            }
+
+            if ([mpItem respondsToSelector:@selector(modelGenericObject)]) {
+                id genericObj = [mpItem modelGenericObject];
+                if (genericObj && [genericObj respondsToSelector:@selector(anyObject)]) {
+                    id modelObj = ((id (*)(id, SEL))objc_msgSend)(genericObj, @selector(anyObject));
+                    if (modelObj && [modelObj respondsToSelector:@selector(lyrics)]) {
+                        id lyrics = ((id (*)(id, SEL))objc_msgSend)(modelObj, @selector(lyrics));
+                        if (lyrics && [lyrics respondsToSelector:@selector(TTML)]) {
+                            NSString *ttml = ((NSString * (*)(id, SEL))objc_msgSend)(lyrics, @selector(TTML));
+                            double firstStart = -1.0;
+                            double lastEnd = -1.0;
+                            if (AMCFExtractLyricBoundsFromTTML(ttml, &firstStart, &lastEnd)) {
+                                info.firstLyricStart = firstStart;
+                                info.lastLyricEnd = lastEnd;
+                                NSString *key = [self cacheKeyForTitle:info.title artist:info.artist];
+                                [self storeLyricBoundsFirst:firstStart last:lastEnd forKey:key];
+                            }
+                        }
+                    }
+                }
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+
+    if (info.lastLyricEnd <= 0.0) {
+        AMCFLyricBoundsEntry *cached = [self cachedLyricBoundsForTitle:info.title artist:info.artist];
+        if (cached) {
+            info.firstLyricStart = cached.firstLyricStart;
+            info.lastLyricEnd = cached.lastLyricEnd;
+        }
+    }
+
+    itemState.cachedTrackInfo = info;
+    itemState.cachedTrackDuration = info.duration;
+    itemState.trackInfoDirty = NO;
+    return info;
+}
+
+- (AMCFPlaybackContext *)currentPlaybackContextForPlayer:(AVQueuePlayer *)player {
+    AMCFPlaybackContext *ctx = [[AMCFPlaybackContext alloc] init];
+    ctx.isExternalPlayback = player.isExternalPlaybackActive;
+
+    Class defaultsCls = NSClassFromString(@"MPPlaybackUserDefaults");
+    if (defaultsCls && [defaultsCls respondsToSelector:@selector(standardUserDefaults)]) {
+        id defaults = ((id (*)(id, SEL))objc_msgSend)(defaultsCls, @selector(standardUserDefaults));
+        if ([defaults respondsToSelector:@selector(musicShuffleType)]) {
+            MPShuffleType shuffle = [defaults musicShuffleType];
+            ctx.isShuffle = (shuffle != MPShuffleTypeOff);
+        }
+        if ([defaults respondsToSelector:@selector(musicRepeatType)]) {
+            MPRepeatType repeatType = [defaults musicRepeatType];
+            ctx.isRepeatOne = (repeatType == MPRepeatTypeOne);
+        }
+    }
+    return ctx;
+}
+
+- (void)applyAdvanceCMTime:(CMTime)target toItem:(AVPlayerItem *)item {
+    if (!item || ![item respondsToSelector:@selector(setAdvanceTimeForOverlappedPlayback:)]) {
+        return;
+    }
+    AMCFItemState *state = AMCFGetItemState(item);
+    CMTime current = [item respondsToSelector:@selector(advanceTimeForOverlappedPlayback)]
+        ? ((CMTime (*)(id, SEL))objc_msgSend)(item, @selector(advanceTimeForOverlappedPlayback))
+        : kCMTimeInvalid;
+
+    double targetSec = CMTIME_IS_NUMERIC(target) ? CMTimeGetSeconds(target) : -1.0;
+    if (!CMTIME_IS_NUMERIC(target) || !isfinite(targetSec) || targetSec <= 0.5) {
+        BOOL wasSet = [item respondsToSelector:@selector(advanceTimeForOverlappedPlaybackWasSet)]
+            ? [item advanceTimeForOverlappedPlaybackWasSet]
+            : CMTIME_IS_VALID(current);
+        if (CMTIME_IS_VALID(current) || wasSet) {
+            @try {
+                ((void (*)(id, SEL, CMTime))objc_msgSend)(item, @selector(setAdvanceTimeForOverlappedPlayback:), kCMTimeInvalid);
+            } @catch (NSException *exception) {
+                [self appendLog:[NSString stringWithFormat:@"clearAdvanceTime exception: %@", exception.reason] force:YES];
+            }
+        }
+        state.hasScheduledAdvance = NO;
+        state.scheduledAdvanceSeconds = 0.0;
+        return;
+    }
+
+    if (CMTIME_IS_NUMERIC(current) && fabs(CMTimeGetSeconds(current) - targetSec) < 0.02) {
+        state.hasScheduledAdvance = YES;
+        state.scheduledAdvanceSeconds = targetSec;
+        return;
+    }
+    @try {
+        ((void (*)(id, SEL, CMTime))objc_msgSend)(item, @selector(setAdvanceTimeForOverlappedPlayback:), target);
+        state.hasScheduledAdvance = YES;
+        state.scheduledAdvanceSeconds = targetSec;
+    } @catch (NSException *exception) {
+        [self appendLog:[NSString stringWithFormat:@"setAdvanceTime exception: %@", exception.reason] force:YES];
+    }
+}
+
+- (void)appendRampForStyle:(AMCFCurveStyle)style
+                  isFadeIn:(BOOL)isFadeIn
+              startSeconds:(double)startSeconds
+           durationSeconds:(double)durationSeconds
+              toParameters:(AVMutableAudioMixInputParameters *)params {
+    if (durationSeconds <= 0.0 || !params) {
+        return;
+    }
+
+    if (style == AMCFCurveStyleEqualPower) {
+        SEL pubSel = @selector(setVolumeRampFromStartVolume:toEndVolume:timeRange:rampMode:);
+        SEL privSel = @selector(_setVolumeRampFromStartVolume:toEndVolume:timeRange:rampMode:);
+        SEL rampSel = [params respondsToSelector:pubSel] ? pubSel : ([params respondsToSelector:privSel] ? privSel : NULL);
+        if (rampSel) {
+            CMTimeRange range = CMTimeRangeMake(CMTimeMakeWithSeconds(startSeconds, 600),
+                                                CMTimeMakeWithSeconds(durationSeconds, 600));
+            float startVol = isFadeIn ? 0.0f : 1.0f;
+            float endVol = isFadeIn ? 1.0f : 0.0f;
+            ((void (*)(id, SEL, float, float, CMTimeRange, NSInteger))objc_msgSend)(
+                params, rampSel, startVol, endVol, range, 1);
+            return;
+        }
+    }
+
+    static const NSUInteger kSegments = 24;
+    AMCFRampSegment segments[kSegments];
+    AMCFGenerateRampSegments(style, isFadeIn, kSegments, segments);
+
+    const CMTimeValue startTickBase = llround(startSeconds * 600.0);
+    const CMTimeValue endTickBase = llround((startSeconds + durationSeconds) * 600.0);
+    const CMTimeValue totalTicks = endTickBase - startTickBase;
+    if (totalTicks <= 0) {
+        return;
+    }
+
+    CMTimeValue prevTick = startTickBase;
+    for (NSUInteger i = 0; i < kSegments; i++) {
+        CMTimeValue nextTick = (i == kSegments - 1)
+            ? endTickBase
+            : startTickBase + llround((double)totalTicks * (segments[i].normalizedStart + segments[i].normalizedDuration));
+        if (nextTick <= prevTick) {
+            nextTick = MIN(endTickBase, prevTick + 1);
+        }
+        if (nextTick <= prevTick) {
+            continue;
+        }
+        CMTimeRange segRange = CMTimeRangeMake(CMTimeMake(prevTick, 600), CMTimeMake(nextTick - prevTick, 600));
+        [params setVolumeRampFromStartVolume:segments[i].startVolume
+                                 toEndVolume:segments[i].endVolume
+                                   timeRange:segRange];
+        prevTick = nextTick;
+    }
+}
+
+- (void)applyManagedForwardEndTime:(CMTime)endTime toItem:(AVPlayerItem *)item {
+    if (!item) {
+        return;
+    }
+    AMCFItemState *state = AMCFGetItemState(item);
+    CMTime current = item.forwardPlaybackEndTime;
+    double targetSec = CMTIME_IS_NUMERIC(endTime) ? CMTimeGetSeconds(endTime) : -1.0;
+
+    if (!CMTIME_IS_NUMERIC(endTime) || !isfinite(targetSec) || targetSec <= 0.2) {
+        if (state.tweakManagedForwardEndTime) {
+            @try {
+                item.forwardPlaybackEndTime = kCMTimeInvalid;
+            } @catch (NSException *exception) {
+                [self appendLog:[NSString stringWithFormat:@"clearForwardEndTime exception: %@", exception.reason] force:YES];
+            }
+            state.tweakManagedForwardEndTime = NO;
+        }
+        return;
+    }
+
+    if (CMTIME_IS_NUMERIC(current) && fabs(CMTimeGetSeconds(current) - targetSec) < 0.02) {
+        state.tweakManagedForwardEndTime = YES;
+        return;
+    }
+
+    CFTimeInterval t0 = CACurrentMediaTime();
+    @try {
+        item.forwardPlaybackEndTime = endTime;
+        state.tweakManagedForwardEndTime = YES;
+    } @catch (NSException *exception) {
+        [self appendLog:[NSString stringWithFormat:@"setForwardEndTime exception: %@", exception.reason] force:YES];
+    }
+    double mainMs = (CACurrentMediaTime() - t0) * 1000.0;
+    double curSec = CMTimeGetSeconds(item.currentTime);
+    double rem = (_lastOutgoingDuration > 0.0 && isfinite(curSec)) ? (_lastOutgoingDuration - curSec) : 0.0;
+    [self appendLog:[NSString stringWithFormat:@"T_FWD_END rem=-%.2fs main_dt=%.1fms target=%.2fs",
+                     rem, mainMs, targetSec]
+              force:YES];
+}
+
+- (void)stopTailPlayerForReason:(NSString *)reason {
+    if (_tailFadeTimer) {
+        [_tailFadeTimer invalidate];
+        _tailFadeTimer = nil;
+    }
+    BOOL wasActive = _tailPlaybackActive || _tailPrestartStarted || (_tailItem != nil);
+    _tailPlaybackActive = NO;
+    _tailPrestartStarted = NO;
+    _tailFadeArmed = NO;
+    _tailItem = nil;
+
+    AVPlayer *tp = _tailPlayer;
+    if (tp && _tailQueue) {
+        dispatch_async(_tailQueue, ^{
+            @try {
+                [tp pause];
+                tp.volume = 0.0f;
+                [tp replaceCurrentItemWithPlayerItem:nil];
+            } @catch (NSException *exception) {
+            }
+        });
+    }
+    if (wasActive && reason.length > 0) {
+        [self appendLog:[NSString stringWithFormat:@"tailPlayer stopped (%@)", reason] force:NO];
+    }
+    if ([reason isEqualToString:@"fade-complete"]) {
+        [self scheduleStatusSnapshotFlushAfter:0.6];
+    }
+}
+
+- (void)pollTailPrewarmForItem:(AVPlayerItem *)copyItem
+                 outgoingState:(AMCFItemState *)state
+                  startSeconds:(double)startSec
+                        player:(AVQueuePlayer *)musicPlayer
+                 waitStartTime:(CFTimeInterval)waitStartTime
+                      deadline:(CFTimeInterval)deadline {
+    if (_tailItem != copyItem) {
+        state.tailPrewarmInFlight = NO;
+        return;
+    }
+    if (copyItem.status == AVPlayerItemStatusFailed || copyItem.error != nil) {
+        state.tailPrewarmInFlight = NO;
+        state.tailPrewarmFailed = YES;
+        [self appendLog:@"tailPlayer item status failed" force:YES];
+        [self stopTailPlayerForReason:@"item-failed"];
+        [self evaluatePlayer:musicPlayer reason:@"tail-item-failed"];
+        return;
+    }
+    if (copyItem.status != AVPlayerItemStatusReadyToPlay) {
+        if (CACurrentMediaTime() >= deadline) {
+            state.tailPrewarmInFlight = NO;
+            state.tailPrewarmFailed = YES;
+            [self appendLog:@"tailPlayer ready timeout" force:YES];
+            [self stopTailPlayerForReason:@"ready-timeout"];
+            [self evaluatePlayer:musicPlayer reason:@"tail-ready-timeout"];
+            return;
+        }
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf pollTailPrewarmForItem:copyItem
+                               outgoingState:state
+                                startSeconds:startSec
+                                      player:musicPlayer
+                               waitStartTime:waitStartTime
+                                    deadline:deadline];
+        });
+        return;
+    }
+
+    double waitMs = (CACurrentMediaTime() - waitStartTime) * 1000.0;
+    [self appendLog:[NSString stringWithFormat:@"T_READY wait_dt=%.1fms", waitMs] force:YES];
+
+    __weak typeof(self) weakSelf = self;
+    AVPlayer *tp = _tailPlayer;
+    dispatch_async(_tailQueue, ^{
+        if (!tp || tp.currentItem != copyItem) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                state.tailPrewarmInFlight = NO;
+            });
+            return;
+        }
+        CFTimeInterval seekT0 = CACurrentMediaTime();
+        CMTime seekTarget = CMTimeMake(llround(startSec * 1000.0), 1000);
+        [tp seekToTime:seekTarget
+       toleranceBefore:kCMTimeZero
+        toleranceAfter:kCMTimeZero
+     completionHandler:^(BOOL seekOK) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) {
+                return;
+            }
+            double seekMs = (CACurrentMediaTime() - seekT0) * 1000.0;
+            [strongSelf appendLog:[NSString stringWithFormat:@"T_SEEK_DONE seek_dt=%.1fms ok=%d", seekMs, seekOK] force:YES];
+            if (!seekOK || copyItem.status != AVPlayerItemStatusReadyToPlay || copyItem.error != nil) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (strongSelf->_tailItem != copyItem) {
+                        state.tailPrewarmInFlight = NO;
+                        return;
+                    }
+                    state.tailPrewarmInFlight = NO;
+                    state.tailPrewarmFailed = YES;
+                    [strongSelf appendLog:@"tailPlayer seek failed" force:YES];
+                    [strongSelf stopTailPlayerForReason:@"seek-failed"];
+                    [strongSelf evaluatePlayer:musicPlayer reason:@"tail-seek-failed"];
+                });
+                return;
+            }
+            dispatch_async(strongSelf->_tailQueue, ^{
+                if (tp.currentItem != copyItem) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        state.tailPrewarmInFlight = NO;
+                    });
+                    return;
+                }
+                CFTimeInterval prerollT0 = CACurrentMediaTime();
+                [tp prerollAtRate:1.0 completionHandler:^(BOOL prerollOK) {
+                    double prerollMs = (CACurrentMediaTime() - prerollT0) * 1000.0;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        __strong typeof(weakSelf) innerSelf = weakSelf;
+                        if (!innerSelf || innerSelf->_tailItem != copyItem) {
+                            state.tailPrewarmInFlight = NO;
+                            return;
+                        }
+                        [innerSelf appendLog:[NSString stringWithFormat:@"T_PREROLL_DONE preroll_dt=%.1fms ok=%d", prerollMs, prerollOK] force:YES];
+                        state.tailPrewarmInFlight = NO;
+                        if (prerollOK && copyItem.status == AVPlayerItemStatusReadyToPlay && copyItem.error == nil) {
+                            state.tailPrewarmReady = YES;
+                            [innerSelf appendLog:[NSString stringWithFormat:@"tailPlayer prewarm ready @ %.1fs", startSec] force:YES];
+                        } else {
+                            state.tailPrewarmFailed = YES;
+                            [innerSelf appendLog:@"tailPlayer preroll failed" force:YES];
+                            [innerSelf stopTailPlayerForReason:@"preroll-failed"];
+                        }
+                        [innerSelf evaluatePlayer:musicPlayer reason:@"tail-prewarm-result"];
+                        [innerSelf scheduleStatusSnapshotFlushAfter:0.6];
+                    });
+                }];
+            });
+        }];
+    });
+}
+
+- (void)prewarmTailForItem:(AVPlayerItem *)outgoing
+                 atSeconds:(double)prestartSec
+                 fadeStart:(double)fadeStart
+              fadeDuration:(double)fadeDuration
+                curveStyle:(AMCFCurveStyle)curveStyle
+                    player:(AVQueuePlayer *)musicPlayer {
+    AMCFItemState *state = AMCFGetItemState(outgoing);
+    state.tailPrewarmAttempted = YES;
+    state.tailPrewarmInFlight = YES;
+    state.tailPrewarmReady = NO;
+    state.tailPrestarted = NO;
+
+    double outCur = CMTimeGetSeconds(outgoing.currentTime);
+    double rem = (_lastOutgoingDuration > 0.0 && isfinite(outCur)) ? (_lastOutgoingDuration - outCur) : 0.0;
+    [self appendLog:[NSString stringWithFormat:@"T_PREWARM_START rem=-%.2fs targetPrestart=%.2fs", rem, prestartSec] force:YES];
+
+    [self stopTailPlayerForReason:@"new-prewarm"];
+
+    id audioSession = nil;
+    if ([musicPlayer respondsToSelector:@selector(audioSession)]) {
+        @try {
+            audioSession = [musicPlayer audioSession];
+        } @catch (NSException *exception) {
+            audioSession = nil;
+        }
+    }
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_tailQueue, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+
+        CFTimeInterval copyT0 = CACurrentMediaTime();
+        AVPlayerItem *copyItem = nil;
+        @try {
+            copyItem = [outgoing copy];
+        } @catch (NSException *exception) {
+            copyItem = nil;
+        }
+        if (!copyItem) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                state.tailPrewarmInFlight = NO;
+                state.tailPrewarmFailed = YES;
+                [strongSelf appendLog:@"tailPlayer [outgoing copy] returned nil" force:YES];
+            });
+            return;
+        }
+
+        @try {
+            copyItem.forwardPlaybackEndTime = kCMTimeInvalid;
+            AVMutableAudioMix *tailMix = [AVMutableAudioMix audioMix];
+            AVMutableAudioMixInputParameters *tailParams = [AVMutableAudioMixInputParameters audioMixInputParameters];
+            [strongSelf appendRampForStyle:curveStyle
+                                  isFadeIn:NO
+                              startSeconds:fadeStart
+                           durationSeconds:MAX(0.5, fadeDuration)
+                              toParameters:tailParams];
+            tailMix.inputParameters = @[tailParams];
+            copyItem.audioMix = tailMix;
+        } @catch (NSException *exception) {
+        }
+
+        AVPlayer *tp = strongSelf->_tailPlayer;
+        if (!tp) {
+            tp = [[AVPlayer alloc] init];
+            tp.actionAtItemEnd = AVPlayerActionAtItemEndPause;
+            tp.automaticallyWaitsToMinimizeStalling = NO;
+            strongSelf->_tailPlayer = tp;
+        } else {
+            tp.automaticallyWaitsToMinimizeStalling = NO;
+        }
+
+        if (audioSession && [tp respondsToSelector:@selector(setAudioSession:)]) {
+            @try {
+                [tp setAudioSession:audioSession];
+            } @catch (NSException *exception) {
+            }
+        }
+        tp.muted = NO;
+        tp.volume = 0.0f;
+        [tp replaceCurrentItemWithPlayerItem:copyItem];
+        double copyMs = (CACurrentMediaTime() - copyT0) * 1000.0;
+        [strongSelf appendLog:[NSString stringWithFormat:@"T_COPY_DONE bg_dt=%.1fms", copyMs] force:YES];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) mainSelf = weakSelf;
+            if (!mainSelf) {
+                return;
+            }
+            if (musicPlayer.currentItem != outgoing || !state.tailPrewarmAttempted || state.tailPrewarmFailed) {
+                state.tailPrewarmInFlight = NO;
+                dispatch_async(mainSelf->_tailQueue, ^{
+                    @try {
+                        [tp pause];
+                        if (tp.currentItem == copyItem) {
+                            [tp replaceCurrentItemWithPlayerItem:nil];
+                        }
+                    } @catch (NSException *exception) {
+                    }
+                });
+                return;
+            }
+            mainSelf->_tailItem = copyItem;
+            mainSelf->_tailSeekStartSeconds = prestartSec;
+            [mainSelf pollTailPrewarmForItem:copyItem
+                               outgoingState:state
+                                startSeconds:prestartSec
+                                      player:musicPlayer
+                               waitStartTime:CACurrentMediaTime()
+                                    deadline:CACurrentMediaTime() + 4.0];
+        });
+    });
+}
+
+- (void)silentPrestartTailForState:(AMCFItemState *)outgoingState
+                      outgoingItem:(AVPlayerItem *)outgoing
+             targetPrestartSeconds:(double)prestartSec {
+    if (!outgoingState || !outgoingState.tailPrewarmReady || outgoingState.tailPrestarted) {
+        return;
+    }
+    AVPlayer *tp = _tailPlayer;
+    AVPlayerItem *expected = _tailItem;
+    if (!tp || !expected) {
+        return;
+    }
+    outgoingState.tailPrestarted = YES;
+    _tailPrestartStarted = YES;
+
+    double outCur = CMTimeGetSeconds(outgoing.currentTime);
+    double tailCur = CMTimeGetSeconds(expected.currentTime);
+    double rem = (_lastOutgoingDuration > 0.0 && isfinite(outCur)) ? (_lastOutgoingDuration - outCur) : 0.0;
+    double dt = isfinite(outCur) ? (prestartSec - outCur) : -1.0;
+    CMTime hostNow = CMClockGetTime(CMClockGetHostTimeClock());
+
+    __weak typeof(self) weakSelf = self;
+    if (isfinite(outCur) && dt >= 0.08 && dt <= 0.65) {
+        CMTime startHost = CMTimeAdd(hostNow, CMTimeMakeWithSeconds(dt, 1000));
+        [self appendLog:[NSString stringWithFormat:@"T_PRESTART rem=-%.2fs outCur=%.2fs tailCur=%.2fs dt=%+.3fs mode=host-prerolled",
+                         rem, outCur, isfinite(tailCur) ? tailCur : -1.0, dt]
+                  force:YES];
+        dispatch_async(_tailQueue, ^{
+            if (tp.currentItem != expected) {
+                return;
+            }
+            CFTimeInterval playT0 = CACurrentMediaTime();
+            tp.volume = 0.0f;
+            [tp setRate:1.0f time:kCMTimeInvalid atHostTime:startHost];
+            double playMs = (CACurrentMediaTime() - playT0) * 1000.0;
+            [weakSelf appendLog:[NSString stringWithFormat:@"T_PRESTART_BG bg_play_dt=%.1fms", playMs] force:YES];
+        });
+    } else {
+        double lead = 0.35;
+        CMTime startHost = CMTimeAdd(hostNow, CMTimeMakeWithSeconds(lead, 1000));
+        double baseOut = (isfinite(outCur) && outCur >= 0.0) ? outCur : MAX(0.0, prestartSec);
+        CMTime syncMedia = CMTimeMake(llround((baseOut + lead) * 1000.0), 1000);
+        [self appendLog:[NSString stringWithFormat:@"T_PRESTART rem=-%.2fs outCur=%.2fs tailCur=%.2fs dt=%+.3fs mode=host-seek",
+                         rem, isfinite(outCur) ? outCur : -1.0, isfinite(tailCur) ? tailCur : -1.0, dt]
+                  force:YES];
+        dispatch_async(_tailQueue, ^{
+            if (tp.currentItem != expected) {
+                return;
+            }
+            CFTimeInterval playT0 = CACurrentMediaTime();
+            tp.volume = 0.0f;
+            [tp setRate:1.0f time:syncMedia atHostTime:startHost];
+            double playMs = (CACurrentMediaTime() - playT0) * 1000.0;
+            [weakSelf appendLog:[NSString stringWithFormat:@"T_PRESTART_BG bg_play_dt=%.1fms", playMs] force:YES];
+        });
+    }
+}
+
+- (void)beginTailFadeWithDuration:(double)fadeDur
+                       curveStyle:(AMCFCurveStyle)style
+                           player:(AVQueuePlayer *)musicPlayer
+                         outgoing:(AVPlayerItem *)outgoing
+                         incoming:(AVPlayerItem *)incoming {
+    if (_tailFadeArmed || !_tailPlayer || !_tailItem) {
+        return;
+    }
+    CFTimeInterval fnT0 = CACurrentMediaTime();
+    _tailFadeArmed = YES;
+    _tailPlaybackActive = YES;
+    _tailFadeDuration = MAX(0.8, fadeDur);
+    _tailCurveStyle = style;
+    _tailStartTime = CACurrentMediaTime();
+
+    AVPlayer *tp = _tailPlayer;
+    AVPlayerItem *expected = _tailItem;
+    if (!_tailPrestartStarted) {
+        _tailPrestartStarted = YES;
+        dispatch_async(_tailQueue, ^{
+            if (tp.currentItem != expected) {
+                return;
+            }
+            tp.volume = 1.0f;
+            [tp play];
+        });
+    }
+
+    __weak typeof(self) weakSelf = self;
+    __weak AVQueuePlayer *weakMusicPlayer = musicPlayer;
+    _tailFadeTimer = [NSTimer timerWithTimeInterval:0.10
+                                            repeats:YES
+                                              block:^(NSTimer *timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf->_tailPlaybackActive || !strongSelf->_tailPlayer || !strongSelf->_tailItem) {
+            [timer invalidate];
+            return;
+        }
+        double elapsed = CACurrentMediaTime() - strongSelf->_tailStartTime;
+        AVQueuePlayer *mp = weakMusicPlayer ?: [strongSelf primaryMusicPlayer];
+        if (mp) {
+            AMCFPlayerState *mps = AMCFGetPlayerState(mp);
+            if (mp.rate <= 0.01f && (!mps.expectingEarlyAdvance || elapsed > 1.0)) {
+                [strongSelf stopTailPlayerForReason:@"music-paused"];
+                return;
+            }
+        }
+        if (elapsed >= 0.45 && elapsed < 0.65) {
+            double tailCur = CMTimeGetSeconds(strongSelf->_tailItem.currentTime);
+            if (strongSelf->_tailItem.error != nil ||
+                !isfinite(tailCur) ||
+                tailCur < strongSelf->_tailSeekStartSeconds + 0.05) {
+                strongSelf->_tailDRMBlocked = YES;
+                [strongSelf appendLog:@"tailPlayer DRM stalled" force:YES];
+                [strongSelf stopTailPlayerForReason:@"drm-stalled"];
+                return;
+            }
+        }
+        if (elapsed >= strongSelf->_tailFadeDuration + 0.15) {
+            [strongSelf appendLog:@"tailPlayer overlap fade complete" force:YES];
+            [strongSelf stopTailPlayerForReason:@"fade-complete"];
+            return;
+        }
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_tailFadeTimer forMode:NSRunLoopCommonModes];
+
+    double mainMs = (CACurrentMediaTime() - fnT0) * 1000.0;
+    double outCur = outgoing ? CMTimeGetSeconds(outgoing.currentTime) : -1.0;
+    double tailCur = CMTimeGetSeconds(expected.currentTime);
+    double drift = (isfinite(outCur) && isfinite(tailCur)) ? (tailCur - outCur) : 0.0;
+    double rem = (_lastOutgoingDuration > 0.0 && isfinite(outCur)) ? (_lastOutgoingDuration - outCur) : 0.0;
+    double inBuf = AMCFLoadedBufferDuration(incoming);
+    [self appendLog:[NSString stringWithFormat:@"T_FADE_BEGIN rem=-%.2fs main_dt=%.1fms outCur=%.2fs tailCur=%.2fs drift=%+.3fs tailCtrl=%ld inBuf=%.1fs",
+                     rem, mainMs, outCur, tailCur, drift, (long)tp.timeControlStatus, inBuf]
+              force:YES];
+}
+
+- (void)applyAudioMixToItem:(AVPlayerItem *)item
+              introDuration:(double)introDuration
+                 outroStart:(double)outroStart
+              outroDuration:(double)outroDuration
+              totalDuration:(double)totalDuration
+                 curveStyle:(AMCFCurveStyle)style {
+    if (!item) {
+        return;
+    }
+    AMCFItemState *state = AMCFGetItemState(item);
+
+    BOOL hasIntro = (introDuration > 0.0);
+    BOOL hasOutro = (outroDuration > 0.0 && totalDuration > 0.2);
+    double effectiveOutroStart = hasOutro ? MAX(hasIntro ? introDuration : 0.0, outroStart) : 0.0;
+    double effectiveOutro = hasOutro ? MIN(outroDuration, MAX(0.0, totalDuration - effectiveOutroStart)) : 0.0;
+    if (effectiveOutro < 0.05) {
+        hasOutro = NO;
+        effectiveOutro = 0.0;
+        effectiveOutroStart = 0.0;
+    }
+
+    NSString *sig = [NSString stringWithFormat:@"in=%.2f|os=%.2f|od=%.2f|dur=%.2f|curve=%ld",
+                     hasIntro ? introDuration : 0.0,
+                     hasOutro ? effectiveOutroStart : 0.0,
+                     hasOutro ? effectiveOutro : 0.0,
+                     totalDuration,
+                     (long)style];
+    if ([state.appliedSignature isEqualToString:sig]) {
+        return;
+    }
+
+    if (!hasIntro && !hasOutro) {
+        if (state.tweakManagedAudioMix) {
+            item.audioMix = nil;
+            state.tweakManagedAudioMix = NO;
+        }
+        state.outroFadeDuration = 0.0;
+        state.appliedSignature = sig;
+        return;
+    }
+
+    CFTimeInterval mixT0 = CACurrentMediaTime();
+    AVMutableAudioMix *mix = [AVMutableAudioMix audioMix];
+    AVMutableAudioMixInputParameters *params = [AVMutableAudioMixInputParameters audioMixInputParameters];
+
+    if (hasIntro) {
+        [self appendRampForStyle:style
+                        isFadeIn:YES
+                    startSeconds:0.0
+                 durationSeconds:introDuration
+                    toParameters:params];
+    }
+    if (hasOutro) {
+        [self appendRampForStyle:style
+                        isFadeIn:NO
+                    startSeconds:effectiveOutroStart
+                 durationSeconds:effectiveOutro
+                    toParameters:params];
+    }
+
+    mix.inputParameters = @[params];
+    item.audioMix = mix;
+    state.tweakManagedAudioMix = YES;
+    state.outroFadeDuration = effectiveOutro;
+    state.appliedSignature = sig;
+
+    double mainMs = (CACurrentMediaTime() - mixT0) * 1000.0;
+    double itemCur = CMTimeGetSeconds(item.currentTime);
+    double rem = (totalDuration > 0.0 && isfinite(itemCur)) ? (totalDuration - itemCur) : 0.0;
+    if (hasOutro) {
+        [self appendLog:[NSString stringWithFormat:@"T_OUT_MIX rem=-%.2fs main_dt=%.1fms os=%.2f od=%.2f",
+                         rem, mainMs, effectiveOutroStart, effectiveOutro]
+                  force:YES];
+    } else if (hasIntro) {
+        [self appendLog:[NSString stringWithFormat:@"T_IN_MIX rem=-%.2fs main_dt=%.1fms in=%.2f",
+                         rem, mainMs, introDuration]
+                  force:YES];
+    }
+}
+
+- (void)clearManagedMixAndAdvanceForPlayer:(AVQueuePlayer *)player {
+    [self stopTailPlayerForReason:@"clear-all"];
+    AMCFPlayerState *pState = AMCFGetPlayerState(player);
+    pState.expectingEarlyAdvance = NO;
+    pState.isOverlapping = NO;
+    for (AVPlayerItem *item in player.items) {
+        [self applyAdvanceCMTime:kCMTimeInvalid toItem:item];
+        [self applyManagedForwardEndTime:kCMTimeInvalid toItem:item];
+        AMCFItemState *state = AMCFGetItemState(item);
+        state.introFadeDuration = 0.0;
+        state.introFadeCleared = YES;
+        state.outroFadeDuration = 0.0;
+        state.hasScheduledAdvance = NO;
+        state.scheduledAdvanceSeconds = 0.0;
+        state.tailPrewarmAttempted = NO;
+        state.tailPrewarmInFlight = NO;
+        state.tailPrewarmReady = NO;
+        state.tailPrestarted = NO;
+        state.tailPrewarmFailed = NO;
+        state.appliedSignature = nil;
+        if (state.tweakManagedAudioMix) {
+            item.audioMix = nil;
+            state.tweakManagedAudioMix = NO;
+        }
+    }
+}
+
+- (void)evaluateAllPlayersForReason:(NSString *)reason {
+    for (AVQueuePlayer *player in [_players allObjects]) {
+        [self evaluatePlayer:player reason:reason];
+    }
+}
+
+- (void)evaluatePlayer:(AVQueuePlayer *)player reason:(NSString *)reason {
+    if (![self isMusicAudioPlayer:player]) {
+        return;
+    }
+
+    AMCFPlayerState *pState = AMCFGetPlayerState(player);
+    NSArray<AVPlayerItem *> *items = player.items;
+    if (items.count == 0) {
+        return;
+    }
+
+    if (!_settings.enabled) {
+        [self clearManagedMixAndAdvanceForPlayer:player];
+        _lastPlan = AMCFComputeTransitionPlan(nil, nil, nil, _settings);
+        _lastDecisionSummary = @"已关闭";
+        _lastMechanismSummary = @"已关闭";
+        _lastScheduledAdvanceSeconds = 0.0;
+        return;
+    }
+
+    if ([player respondsToSelector:@selector(supportsAdvanceTimeForOverlappedPlayback)] &&
+        [player respondsToSelector:@selector(setSupportsAdvanceTimeForOverlappedPlayback:)] &&
+        ![player supportsAdvanceTimeForOverlappedPlayback]) {
+        @try {
+            [player setSupportsAdvanceTimeForOverlappedPlayback:YES];
+        } @catch (NSException *exception) {
+            [self appendLog:[NSString stringWithFormat:@"late setSupportsOverlap ignored: %@", exception.reason] force:NO];
+        }
+    }
+
+    AVPlayerItem *outgoing = items[0];
+    AVPlayerItem *incoming = items.count > 1 ? items[1] : nil;
+
+    AMCFItemState *outgoingState = AMCFGetItemState(outgoing);
+    if (pState.isOverlapping && outgoingState.introFadeDuration > 0.0 && !outgoingState.introFadeCleared) {
+        double curSec = CMTimeGetSeconds(outgoing.currentTime);
+        if (!isfinite(curSec) || curSec < outgoingState.introFadeDuration + 0.35) {
+            return;
+        }
+    }
+
+    double activeIntro = (outgoingState.introFadeDuration > 0.0 && !outgoingState.introFadeCleared)
+        ? outgoingState.introFadeDuration
+        : 0.0;
+
+    AMCFTrackInfo *outInfo = [self buildTrackInfoForPlayerItem:outgoing];
+    AMCFTrackInfo *inInfo = incoming ? [self buildTrackInfoForPlayerItem:incoming] : nil;
+    AMCFPlaybackContext *ctx = [self currentPlaybackContextForPlayer:player];
+    AMCFTransitionPlan *plan = AMCFComputeTransitionPlan(outInfo, inInfo, ctx, _settings);
+
+    _lastOutgoingTitle = outInfo.title ?: @"未知曲目";
+    _lastIncomingTitle = inInfo.title ?: @"队列末尾";
+    _lastOutgoingDuration = outInfo.duration;
+    _lastIncomingDuration = inInfo.duration;
+    _lastOutgoingLyricEnd = outInfo.lastLyricEnd;
+    _lastIncomingLyricStart = inInfo.firstLyricStart;
+    _lastPlan = plan;
+
+    BOOL nativeCanOverlap = (outgoing && incoming) &&
+        [player respondsToSelector:@selector(canOverlapPlaybackFromPlayerItem:toPlayerItem:)] &&
+        [player canOverlapPlaybackFromPlayerItem:outgoing toPlayerItem:incoming];
+
+    if (outgoing && incoming) {
+        NSString *pairKey = [NSString stringWithFormat:@"%p->%p", outgoing, incoming];
+        if (![_lastLoggedPairKey isEqualToString:pairKey]) {
+            _lastLoggedPairKey = pairKey;
+            double pairSched = plan.enabled ? MAX(0.0, outInfo.duration - plan.duration) : 0.0;
+            [self appendLog:[NSString stringWithFormat:@"PAIR out=«%@»(dur=%.1fs,stream=%d,fmt=%@,buf=%.1fs) -> in=«%@»(dur=%.1fs,stream=%d,fmt=%@,status=%ld,buf=%.1fs) | nativeCanOverlap=%d | plan=%.1fs@%.1fs",
+                             _lastOutgoingTitle, outInfo.duration, AMCFIsItemStreaming(outgoing), AMCFAudioFormatTag(outgoing), AMCFLoadedBufferDuration(outgoing),
+                             _lastIncomingTitle, inInfo.duration, AMCFIsItemStreaming(incoming), AMCFAudioFormatTag(incoming), (long)incoming.status, AMCFLoadedBufferDuration(incoming),
+                             nativeCanOverlap,
+                             plan.enabled ? plan.duration : 0.0,
+                             pairSched]
+                      force:YES];
+            [self scheduleStatusSnapshotFlushAfter:0.6];
+        }
+    }
+
+    if (plan.enabled && outgoing && incoming && outInfo.duration > plan.duration + 0.5) {
+        double curSec = CMTimeGetSeconds(outgoing.currentTime);
+
+        if (nativeCanOverlap) {
+            CMTime advanceTime = AMCFComputeAdvanceTimeForOverlappedPlayback(outInfo.duration, plan.duration);
+            double advanceSec = CMTIME_IS_NUMERIC(advanceTime) ? CMTimeGetSeconds(advanceTime) : -1.0;
+
+            if (advanceSec <= 0.5 || (!outgoingState.hasScheduledAdvance && isfinite(curSec) && curSec > 0.0 && curSec >= advanceSec - 0.5)) {
+                _lastScheduledAdvanceSeconds = 0.0;
+                _lastMechanismSummary = @"跳过";
+                _lastDecisionSummary = @"跳过 (当前曲目已临近结尾)";
+                [self applyAdvanceCMTime:kCMTimeInvalid toItem:outgoing];
+                [self applyManagedForwardEndTime:kCMTimeInvalid toItem:outgoing];
+                [self applyAudioMixToItem:outgoing
+                            introDuration:activeIntro
+                               outroStart:0.0
+                            outroDuration:0.0
+                            totalDuration:outInfo.duration
+                               curveStyle:_settings.curveStyle];
+                AMCFItemState *inState = AMCFGetItemState(incoming);
+                inState.introFadeDuration = 0.0;
+                inState.introFadeCleared = YES;
+                [self applyAdvanceCMTime:kCMTimeInvalid toItem:incoming];
+                [self applyAudioMixToItem:incoming
+                            introDuration:0.0
+                               outroStart:0.0
+                            outroDuration:0.0
+                            totalDuration:inInfo.duration
+                               curveStyle:_settings.curveStyle];
+            } else {
+                _lastScheduledAdvanceSeconds = advanceSec;
+                _lastMechanismSummary = @"CoreMedia 原生重叠";
+                _lastDecisionSummary = [NSString stringWithFormat:@"%@ · %.2f 秒 @ %.1fs [原生重叠]",
+                                        plan.isAutoMode ? @"自动" : @"手动",
+                                        plan.duration,
+                                        advanceSec];
+                [self applyManagedForwardEndTime:kCMTimeInvalid toItem:outgoing];
+                [self applyAdvanceCMTime:advanceTime toItem:outgoing];
+                [self applyAudioMixToItem:outgoing
+                            introDuration:activeIntro
+                               outroStart:advanceSec
+                            outroDuration:plan.duration
+                            totalDuration:outInfo.duration
+                               curveStyle:plan.curveStyle];
+
+                AMCFItemState *inState = AMCFGetItemState(incoming);
+                inState.introFadeDuration = plan.duration;
+                inState.introFadeCleared = NO;
+                [self applyAdvanceCMTime:kCMTimeInvalid toItem:incoming];
+                [self applyAudioMixToItem:incoming
+                            introDuration:plan.duration
+                               outroStart:0.0
+                            outroDuration:0.0
+                            totalDuration:inInfo.duration > 0.0 ? inInfo.duration : (plan.duration + 30.0)
+                               curveStyle:plan.curveStyle];
+
+                pState.activeOutgoingItem = outgoing;
+                pState.activeIncomingItem = incoming;
+
+                if (isfinite(curSec) && curSec >= advanceSec + 0.45 && !pState.isOverlapping) {
+                    pState.expectingEarlyAdvance = YES;
+                    pState.earlyAdvanceArmedAt = CACurrentMediaTime();
+                    pState.armedSwitchSeconds = curSec + 0.05;
+                    [self applyManagedForwardEndTime:CMTimeMake(llround((curSec + 0.05) * 1000.0), 1000) toItem:outgoing];
+                }
+            }
+        } else {
+            double advanceSec = outInfo.duration - plan.duration;
+            if (advanceSec <= 0.5 || (!outgoingState.hasScheduledAdvance && isfinite(curSec) && curSec > 0.0 && curSec >= advanceSec - 0.5)) {
+                _lastScheduledAdvanceSeconds = 0.0;
+                _lastMechanismSummary = @"跳过";
+                _lastDecisionSummary = @"跳过 (当前曲目已临近结尾)";
+                [self applyAdvanceCMTime:kCMTimeInvalid toItem:outgoing];
+                [self applyManagedForwardEndTime:kCMTimeInvalid toItem:outgoing];
+                [self applyAudioMixToItem:outgoing
+                            introDuration:activeIntro
+                               outroStart:0.0
+                            outroDuration:0.0
+                            totalDuration:outInfo.duration
+                               curveStyle:_settings.curveStyle];
+                AMCFItemState *inState = AMCFGetItemState(incoming);
+                inState.introFadeDuration = 0.0;
+                inState.introFadeCleared = YES;
+                [self applyAdvanceCMTime:kCMTimeInvalid toItem:incoming];
+                [self applyAudioMixToItem:incoming
+                            introDuration:0.0
+                               outroStart:0.0
+                            outroDuration:0.0
+                            totalDuration:inInfo.duration
+                               curveStyle:_settings.curveStyle];
+            } else {
+                [self applyAdvanceCMTime:kCMTimeInvalid toItem:outgoing];
+                outgoingState.hasScheduledAdvance = YES;
+                outgoingState.scheduledAdvanceSeconds = advanceSec;
+                _lastScheduledAdvanceSeconds = advanceSec;
+
+                double prestartSec = MAX(0.0, advanceSec - 1.50);
+                if (!_tailDRMBlocked && !outgoingState.tailPrewarmFailed &&
+                    isfinite(curSec) && curSec >= MAX(1.5, advanceSec - 8.0) && curSec < advanceSec - 2.0 &&
+                    !outgoingState.tailPrewarmAttempted) {
+                    [self prewarmTailForItem:outgoing
+                                   atSeconds:prestartSec
+                                   fadeStart:advanceSec
+                                fadeDuration:plan.duration
+                                  curveStyle:plan.curveStyle
+                                      player:player];
+                }
+
+                if (outgoingState.tailPrewarmReady && !_tailDRMBlocked) {
+                    _lastMechanismSummary = outgoingState.tailPrestarted ? @"双轨静音预启中" : @"双轨预热已就绪";
+                    _lastDecisionSummary = [NSString stringWithFormat:@"%@ · %.2f 秒 @ %.1fs [%@]",
+                                            plan.isAutoMode ? @"自动" : @"手动",
+                                            plan.duration,
+                                            advanceSec,
+                                            _lastMechanismSummary];
+
+                    AMCFItemState *inState = AMCFGetItemState(incoming);
+                    inState.introFadeDuration = plan.duration;
+                    inState.introFadeCleared = NO;
+                    [self applyAdvanceCMTime:kCMTimeInvalid toItem:incoming];
+                    [self applyAudioMixToItem:incoming
+                                introDuration:plan.duration
+                                   outroStart:0.0
+                                outroDuration:0.0
+                                totalDuration:inInfo.duration > 0.0 ? inInfo.duration : (plan.duration + 30.0)
+                                   curveStyle:plan.curveStyle];
+                    [self applyManagedForwardEndTime:kCMTimeInvalid toItem:outgoing];
+
+                    if (isfinite(curSec) && curSec >= prestartSec - 0.45 && curSec <= advanceSec - 0.20 &&
+                        !outgoingState.tailPrestarted) {
+                        [self silentPrestartTailForState:outgoingState outgoingItem:outgoing targetPrestartSeconds:prestartSec];
+                    }
+                    if (isfinite(curSec) && curSec >= advanceSec - 0.03 && curSec <= advanceSec + 0.5 &&
+                        !_tailFadeArmed) {
+                        [self beginTailFadeWithDuration:plan.duration curveStyle:plan.curveStyle player:player outgoing:outgoing incoming:incoming];
+                        if (player.currentItem == outgoing && items.count >= 2) {
+                            CFTimeInterval advT0 = CACurrentMediaTime();
+                            float savedPlayerVol = player.volume;
+                            if (savedPlayerVol <= 0.01f) {
+                                savedPlayerVol = 1.0f;
+                            }
+                            pState.expectingEarlyAdvance = YES;
+                            pState.earlyAdvanceArmedAt = advT0;
+                            pState.armedSwitchSeconds = advanceSec;
+                            player.volume = 0.0f;
+                            if (_tailPlayer) {
+                                _tailPlayer.volume = savedPlayerVol;
+                            }
+                            @try {
+                                [player advanceToNextItem];
+                            } @finally {
+                                player.volume = savedPlayerVol;
+                            }
+                            double advMs = (CACurrentMediaTime() - advT0) * 1000.0;
+                            AVPlayerItem *curItem = player.currentItem;
+                            BOOL curIsIn = (curItem && curItem == incoming);
+                            double inBuf = AMCFLoadedBufferDuration(incoming);
+                            NSString *waitReason = player.reasonForWaitingToPlay ?: @"none";
+                            [self appendLog:[NSString stringWithFormat:@"T_ADVANCE main_dt=%.1fms curIsIn=%d inCtrl=%ld inBuf=%.1fs wait=%@",
+                                             advMs, curIsIn, (long)player.timeControlStatus, inBuf, waitReason]
+                                      force:YES];
+                            [self scheduleStatusSnapshotFlushAfter:1.0];
+                        } else if (_tailPlayer) {
+                            _tailPlayer.volume = 1.0f;
+                        }
+                    }
+                    if (isfinite(curSec) && curSec >= advanceSec + 0.35 && player.currentItem == outgoing && items.count >= 2) {
+                        pState.expectingEarlyAdvance = YES;
+                        pState.earlyAdvanceArmedAt = CACurrentMediaTime();
+                        [player advanceToNextItem];
+                    }
+                } else {
+                    _lastMechanismSummary = _tailDRMBlocked ? @"双轨受限" : (outgoingState.tailPrewarmInFlight ? @"双轨预热中" : @"双轨待预热");
+                    _lastDecisionSummary = [NSString stringWithFormat:@"%@ · %.2f 秒 @ %.1fs [%@]",
+                                            plan.isAutoMode ? @"自动" : @"手动",
+                                            plan.duration,
+                                            advanceSec,
+                                            _lastMechanismSummary];
+
+                    AMCFItemState *inState = AMCFGetItemState(incoming);
+                    inState.introFadeDuration = 0.0;
+                    inState.introFadeCleared = YES;
+                    [self applyAdvanceCMTime:kCMTimeInvalid toItem:incoming];
+                    [self applyAudioMixToItem:incoming
+                                introDuration:0.0
+                                   outroStart:0.0
+                                outroDuration:0.0
+                                totalDuration:inInfo.duration
+                                   curveStyle:_settings.curveStyle];
+                    [self applyManagedForwardEndTime:kCMTimeInvalid toItem:outgoing];
+                    [self applyAudioMixToItem:outgoing
+                                introDuration:activeIntro
+                                   outroStart:0.0
+                                outroDuration:0.0
+                                totalDuration:outInfo.duration
+                                   curveStyle:_settings.curveStyle];
+                }
+
+                pState.activeOutgoingItem = outgoing;
+                pState.activeIncomingItem = incoming;
+            }
+        }
+    } else {
+        _lastScheduledAdvanceSeconds = 0.0;
+        _lastMechanismSummary = @"跳过";
+        _lastDecisionSummary = [NSString stringWithFormat:@"跳过 (%@)", plan.reason ?: @"unavailable"];
+        [self applyAdvanceCMTime:kCMTimeInvalid toItem:outgoing];
+        [self applyManagedForwardEndTime:kCMTimeInvalid toItem:outgoing];
+        [self applyAudioMixToItem:outgoing
+                    introDuration:activeIntro
+                       outroStart:0.0
+                    outroDuration:0.0
+                    totalDuration:outInfo.duration
+                       curveStyle:_settings.curveStyle];
+        if (incoming) {
+            [self applyAdvanceCMTime:kCMTimeInvalid toItem:incoming];
+            [self applyManagedForwardEndTime:kCMTimeInvalid toItem:incoming];
+            AMCFItemState *inState = AMCFGetItemState(incoming);
+            inState.introFadeDuration = 0.0;
+            inState.introFadeCleared = YES;
+            [self applyAudioMixToItem:incoming
+                        introDuration:0.0
+                           outroStart:0.0
+                        outroDuration:0.0
+                        totalDuration:inInfo.duration
+                           curveStyle:_settings.curveStyle];
+        }
+    }
+
+    for (NSUInteger i = 2; i < items.count; i++) {
+        AVPlayerItem *tail = items[i];
+        [self applyAdvanceCMTime:kCMTimeInvalid toItem:tail];
+        [self applyManagedForwardEndTime:kCMTimeInvalid toItem:tail];
+        AMCFItemState *tailState = AMCFGetItemState(tail);
+        if (tailState.tweakManagedAudioMix) {
+            tailState.introFadeDuration = 0.0;
+            tailState.introFadeCleared = YES;
+            tailState.outroFadeDuration = 0.0;
+            tailState.appliedSignature = nil;
+            tail.audioMix = nil;
+            tailState.tweakManagedAudioMix = NO;
+        }
+    }
+
+    if (![reason isEqualToString:@"heartbeat"]) {
+        [self appendLog:[NSString stringWithFormat:@"eval[%@] out=«%@»(%.1fs) in=«%@»(%.1fs) -> %@",
+                         reason,
+                         _lastOutgoingTitle,
+                         _lastOutgoingDuration,
+                         _lastIncomingTitle,
+                         _lastIncomingDuration,
+                         _lastDecisionSummary]
+                  force:NO];
+    }
+}
+
+- (void)handleManualAdvanceOnPlayer:(AVQueuePlayer *)player {
+    if (![self isMusicAudioPlayer:player]) {
+        return;
+    }
+    AMCFPlayerState *pState = AMCFGetPlayerState(player);
+    if (pState.expectingEarlyAdvance && (CACurrentMediaTime() - pState.earlyAdvanceArmedAt) < 3.0) {
+        pState.expectingEarlyAdvance = NO;
+        pState.isOverlapping = YES;
+        [self appendLog:@"early advance completed -> incoming fade-in active" force:YES];
+        [self scheduleEvaluateForReason:@"early-advance"];
+        return;
+    }
+
+    [self stopTailPlayerForReason:@"manual-skip"];
+    pState.expectingEarlyAdvance = NO;
+    pState.isOverlapping = NO;
+    AVPlayerItem *cur = player.currentItem;
+    if (cur) {
+        [self applyManagedForwardEndTime:kCMTimeInvalid toItem:cur];
+        AMCFItemState *state = AMCFGetItemState(cur);
+        state.introFadeDuration = 0.0;
+        state.introFadeCleared = YES;
+        state.maxReachedTime = 0.0;
+        state.appliedSignature = nil;
+    }
+    [self appendLog:@"manual advance: cleared intro fade on new current item" force:NO];
+    [self evaluatePlayer:player reason:@"manual-advance"];
+}
+
+- (void)handleOverlappedWillBegin:(NSNotification *)note {
+    AVPlayerItem *item = [note.object isKindOfClass:[AVPlayerItem class]] ? note.object : nil;
+    for (AVQueuePlayer *player in [_players allObjects]) {
+        if (![self isMusicAudioPlayer:player]) {
+            continue;
+        }
+        AMCFPlayerState *pState = AMCFGetPlayerState(player);
+        if (!item || item == pState.activeOutgoingItem || item == player.currentItem) {
+            pState.isOverlapping = YES;
+            [self appendLog:@"OverlappedPlaybackWillBegin" force:YES];
+            break;
+        }
+    }
+}
+
+- (void)handleOverlappedDidComplete:(NSNotification *)note {
+    for (AVQueuePlayer *player in [_players allObjects]) {
+        if (![self isMusicAudioPlayer:player]) {
+            continue;
+        }
+        AMCFPlayerState *pState = AMCFGetPlayerState(player);
+        pState.isOverlapping = NO;
+        AVPlayerItem *cur = player.currentItem;
+        if (cur) {
+            AMCFItemState *curState = AMCFGetItemState(cur);
+            curState.introFadeDuration = 0.0;
+            curState.introFadeCleared = YES;
+        }
+        [self appendLog:@"OverlappedPlaybackDidComplete: cleared intro fade" force:YES];
+        [self evaluatePlayer:player reason:@"overlap-complete"];
+        [self scheduleStatusSnapshotFlushAfter:0.6];
+    }
+}
+
+- (void)handleTimeJumped:(NSNotification *)note {
+    AVPlayerItem *item = [note.object isKindOfClass:[AVPlayerItem class]] ? note.object : nil;
+    if (!item || item == _tailItem) {
+        return;
+    }
+    for (AVQueuePlayer *player in [_players allObjects]) {
+        if (![self isMusicAudioPlayer:player] || player.currentItem != item) {
+            continue;
+        }
+        AMCFPlayerState *pState = AMCFGetPlayerState(player);
+        AMCFItemState *itemState = AMCFGetItemState(item);
+        double curSec = CMTimeGetSeconds(item.currentTime);
+
+        if (!pState.expectingEarlyAdvance) {
+            itemState.hasScheduledAdvance = NO;
+            itemState.tailPrewarmAttempted = NO;
+            itemState.tailPrewarmInFlight = NO;
+            itemState.tailPrewarmReady = NO;
+            itemState.tailPrestarted = NO;
+            itemState.tailPrewarmFailed = NO;
+            [self applyManagedForwardEndTime:kCMTimeInvalid toItem:item];
+            if ((_tailPlaybackActive || _tailPrestartStarted || _tailItem != nil) && curSec > 2.0) {
+                [self stopTailPlayerForReason:@"user-seek"];
+            }
+        }
+
+        if (itemState.introFadeDuration > 0.0 && !itemState.introFadeCleared) {
+            if (!pState.isOverlapping || itemState.maxReachedTime > 1.5 || curSec > 1.5) {
+                itemState.introFadeDuration = 0.0;
+                itemState.introFadeCleared = YES;
+                pState.isOverlapping = NO;
+                [self appendLog:[NSString stringWithFormat:@"timeJumped at %.2fs: cleared intro fade", curSec] force:NO];
+            }
+        }
+        [self evaluatePlayer:player reason:@"time-jumped"];
+    }
+}
+
+- (void)handleItemDidPlayToEnd:(NSNotification *)note {
+    AVPlayerItem *endedItem = [note.object isKindOfClass:[AVPlayerItem class]] ? note.object : nil;
+    if (endedItem && endedItem == _tailItem) {
+        [self stopTailPlayerForReason:@"tail-ended"];
+        return;
+    }
+    if (endedItem) {
+        CFTimeInterval endT0 = CACurrentMediaTime();
+        [self applyManagedForwardEndTime:kCMTimeInvalid toItem:endedItem];
+        for (AVQueuePlayer *player in [_players allObjects]) {
+            if (![self isMusicAudioPlayer:player]) {
+                continue;
+            }
+            AMCFPlayerState *pState = AMCFGetPlayerState(player);
+            if (endedItem == pState.activeOutgoingItem) {
+                BOOL wasExpecting = pState.expectingEarlyAdvance;
+                if (wasExpecting) {
+                    pState.expectingEarlyAdvance = NO;
+                    pState.isOverlapping = YES;
+                }
+                AVPlayerItem *curItem = player.currentItem;
+                BOOL curIsIn = (curItem && curItem == pState.activeIncomingItem);
+                double inCur = curItem ? CMTimeGetSeconds(curItem.currentTime) : -1.0;
+                double inBuf = AMCFLoadedBufferDuration(curItem);
+                NSString *waitReason = player.reasonForWaitingToPlay ?: @"none";
+                double mainMs = (CACurrentMediaTime() - endT0) * 1000.0;
+                [self appendLog:[NSString stringWithFormat:@"T_DID_END main_dt=%.1fms expect=%d curIsIn=%d inCur=%.2fs inCtrl=%ld inBuf=%.1fs wait=%@",
+                                 mainMs, wasExpecting, curIsIn, isfinite(inCur) ? inCur : -1.0, (long)player.timeControlStatus, inBuf, waitReason]
+                          force:YES];
+                [self scheduleStatusSnapshotFlushAfter:1.0];
+            }
+        }
+    }
+    [self scheduleEvaluateForReason:@"item-ended"];
+}
+
+- (void)writeStatusSnapshotNow {
+    AMCFSettingsState *cfg = _settings ?: AMCFLoadSettingsState();
+    AVQueuePlayer *musicPlayer = [self primaryMusicPlayer];
+    BOOL supportsOverlap = NO;
+    if (musicPlayer && [musicPlayer respondsToSelector:@selector(supportsAdvanceTimeForOverlappedPlayback)]) {
+        supportsOverlap = [musicPlayer supportsAdvanceTimeForOverlappedPlayback];
+    }
+
+    [_cacheLock lock];
+    NSArray<NSString *> *logsCopy = [_logRing copy];
+    [_cacheLock unlock];
+
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"AMCrossfade %@ (%@)\n", AMCFModuleVersion, AMCFModuleBuildTimestamp()];
+    [out appendFormat:@"seq=%.3f\n", [[NSDate date] timeIntervalSince1970]];
+    [out appendFormat:@"state=%@ | mode=%@ | curve=%@\n",
+     cfg.enabled ? @"已启用" : @"已关闭",
+     cfg.mode == AMCFCrossfadeModeAuto ? @"自动" : @"手动",
+     AMCFDisplayNameForCurveStyle(cfg.curveStyle)];
+    [out appendFormat:@"player=%p nativeOverlapAPI=%@ tailDRMBlocked=%@ queueItems=%lu\n",
+     musicPlayer,
+     supportsOverlap ? @"YES" : @"NO(iOS16)",
+     _tailDRMBlocked ? @"YES" : @"NO",
+     (unsigned long)musicPlayer.items.count];
+    [out appendFormat:@"decision=%@\n", _lastDecisionSummary ?: @"等待切歌评估"];
+    [out appendFormat:@"outgoing=«%@» (dur=%.1fs, lyricEnd=%.1fs, advanceAt=%.1fs)\n",
+     _lastOutgoingTitle ?: @"-", _lastOutgoingDuration, _lastOutgoingLyricEnd, _lastScheduledAdvanceSeconds];
+    [out appendFormat:@"incoming=«%@» (dur=%.1fs, lyricStart=%.1fs)\n",
+     _lastIncomingTitle ?: @"-", _lastIncomingDuration, _lastIncomingLyricStart];
+
+    if (logsCopy.count > 0) {
+        [out appendString:@"\n--- Recent Events ---\n"];
+        [out appendString:[logsCopy componentsJoinedByString:@"\n"]];
+    }
+
+    AMCFWriteStatusSnapshot(out);
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                         (__bridge CFStringRef)AMCFStatusUpdatedNotification,
+                                         NULL, NULL, YES);
+}
+
+@end
+
+// MARK: - Darwin Callbacks
+
+static void AMCFDarwinPrefsChangedCallback(CFNotificationCenterRef center,
+                                           void *observer,
+                                           CFStringRef name,
+                                           const void *object,
+                                           CFDictionaryRef userInfo) {
+    [[AMCFCoordinator shared] reloadSettings];
+}
+
+static void AMCFDarwinRequestStatusCallback(CFNotificationCenterRef center,
+                                            void *observer,
+                                            CFStringRef name,
+                                            const void *object,
+                                            CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[AMCFCoordinator shared] evaluateAllPlayersForReason:@"status-request"];
+        [[AMCFCoordinator shared] writeStatusSnapshotNow];
+    });
+}
+
+static void AMCFDarwinClearLogsCallback(CFNotificationCenterRef center,
+                                        void *observer,
+                                        CFStringRef name,
+                                        const void *object,
+                                        CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[AMCFCoordinator shared] clearLogsAndSnapshot];
+    });
+}
+
+// MARK: - Hooks
+
+static void AMCFEnableOverlappedSupportOnInit(AVQueuePlayer *player) {
+    if (![player isKindOfClass:[AVQueuePlayer class]]) {
+        return;
+    }
+    if ([player respondsToSelector:@selector(setSupportsAdvanceTimeForOverlappedPlayback:)]) {
+        @try {
+            if (![player respondsToSelector:@selector(supportsAdvanceTimeForOverlappedPlayback)] ||
+                ![player supportsAdvanceTimeForOverlappedPlayback]) {
+                [player setSupportsAdvanceTimeForOverlappedPlayback:YES];
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+    [[AMCFCoordinator shared] registerQueuePlayer:player];
+}
+
+%hook AVQueuePlayer
+
+- (instancetype)init {
+    AVQueuePlayer *player = %orig;
+    AMCFEnableOverlappedSupportOnInit(player);
+    return player;
+}
+
+- (instancetype)initWithItems:(NSArray<AVPlayerItem *> *)items {
+    AVQueuePlayer *player = %orig;
+    AMCFEnableOverlappedSupportOnInit(player);
+    [[AMCFCoordinator shared] scheduleEvaluateForReason:@"initWithItems"];
+    return player;
+}
+
+- (void)insertItem:(AVPlayerItem *)item afterItem:(AVPlayerItem *)afterItem {
+    %orig;
+    [[AMCFCoordinator shared] scheduleEvaluateForReason:@"insertItem"];
+}
+
+- (void)removeItem:(AVPlayerItem *)item {
+    %orig;
+    [[AMCFCoordinator shared] scheduleEvaluateForReason:@"removeItem"];
+}
+
+- (void)removeAllItems {
+    %orig;
+    [[AMCFCoordinator shared] scheduleEvaluateForReason:@"removeAllItems"];
+}
+
+- (void)advanceToNextItem {
+    AMCFPlayerState *pState = AMCFGetPlayerState(self);
+    pState.manualAdvanceDepth++;
+    %orig;
+    pState.manualAdvanceDepth = MAX(0, pState.manualAdvanceDepth - 1);
+    [[AMCFCoordinator shared] handleManualAdvanceOnPlayer:self];
+}
+
+%end
+
+%hook AVPlayer
+
+- (instancetype)initWithPlayerItem:(AVPlayerItem *)item {
+    AVPlayer *player = %orig;
+    if ([player isKindOfClass:[AVQueuePlayer class]]) {
+        AMCFEnableOverlappedSupportOnInit((AVQueuePlayer *)player);
+    }
+    return player;
+}
+
+- (void)replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item {
+    if ([self isKindOfClass:[AVQueuePlayer class]]) {
+        AVQueuePlayer *qp = (AVQueuePlayer *)self;
+        AMCFPlayerState *pState = AMCFGetPlayerState(qp);
+        pState.manualAdvanceDepth++;
+        %orig;
+        pState.manualAdvanceDepth = MAX(0, pState.manualAdvanceDepth - 1);
+        [[AMCFCoordinator shared] handleManualAdvanceOnPlayer:qp];
+        return;
+    }
+    %orig;
+}
+
+%end
+
+// MARK: - Dynamic Private Method Hooks
+
+typedef id (*AMCFInitDispatchQueueIMP)(__attribute__((ns_consumed)) id, SEL, dispatch_queue_t) __attribute__((ns_returns_retained));
+static AMCFInitDispatchQueueIMP AMCFOrigPlayerInitWithDispatchQueue = NULL;
+static id AMCFHookPlayerInitWithDispatchQueue(__attribute__((ns_consumed)) id self,
+                                              SEL _cmd,
+                                              dispatch_queue_t queue) __attribute__((ns_returns_retained)) {
+    id player = AMCFOrigPlayerInitWithDispatchQueue
+        ? AMCFOrigPlayerInitWithDispatchQueue(self, _cmd, queue)
+        : nil;
+    if ([player isKindOfClass:[AVQueuePlayer class]]) {
+        AMCFEnableOverlappedSupportOnInit((AVQueuePlayer *)player);
+    }
+    return player;
+}
+
+static void (*AMCFOrigQueuePlayerSetSupportsOverlap)(id, SEL, BOOL) = NULL;
+static void AMCFHookQueuePlayerSetSupportsOverlap(id self, SEL _cmd, BOOL supports) {
+    if ([self respondsToSelector:@selector(supportsAdvanceTimeForOverlappedPlayback)] &&
+        [(AVQueuePlayer *)self supportsAdvanceTimeForOverlappedPlayback]) {
+        return;
+    }
+    if (AMCFOrigQueuePlayerSetSupportsOverlap) {
+        @try {
+            AMCFOrigQueuePlayerSetSupportsOverlap(self, _cmd, YES);
+        } @catch (NSException *exception) {
+        }
+    }
+}
+
+static void (*AMCFOrigQueuePlayerMPCSetSupportsOverlap)(id, SEL, BOOL) = NULL;
+static void AMCFHookQueuePlayerMPCSetSupportsOverlap(id self, SEL _cmd, BOOL supports) {
+    AMCFEnableOverlappedSupportOnInit((AVQueuePlayer *)self);
+}
+
+static void (*AMCFOrigMPAVItemSetPlayerItem)(id, SEL, AVPlayerItem *) = NULL;
+static void AMCFHookMPAVItemSetPlayerItem(id self, SEL _cmd, AVPlayerItem *item) {
+    if (AMCFOrigMPAVItemSetPlayerItem) {
+        AMCFOrigMPAVItemSetPlayerItem(self, _cmd, item);
+    }
+    [[AMCFCoordinator shared] linkMPAVItem:self toPlayerItem:item];
+}
+
+static void (*AMCFOrigMPAVItemReplacePlayerItem)(id, SEL, AVPlayerItem *) = NULL;
+static void AMCFHookMPAVItemReplacePlayerItem(id self, SEL _cmd, AVPlayerItem *item) {
+    if (AMCFOrigMPAVItemReplacePlayerItem) {
+        AMCFOrigMPAVItemReplacePlayerItem(self, _cmd, item);
+    }
+    [[AMCFCoordinator shared] linkMPAVItem:self toPlayerItem:item];
+}
+
+static void (*AMCFOrigMPAVItemAddObservations)(id, SEL, AVPlayerItem *) = NULL;
+static void AMCFHookMPAVItemAddObservations(id self, SEL _cmd, AVPlayerItem *item) {
+    if (AMCFOrigMPAVItemAddObservations) {
+        AMCFOrigMPAVItemAddObservations(self, _cmd, item);
+    }
+    [[AMCFCoordinator shared] linkMPAVItem:self toPlayerItem:item];
+}
+
+static void (*AMCFOrigMPModelLyricsSetTTML)(id, SEL, NSString *) = NULL;
+static void AMCFHookMPModelLyricsSetTTML(id self, SEL _cmd, NSString *ttml) {
+    if (AMCFOrigMPModelLyricsSetTTML) {
+        AMCFOrigMPModelLyricsSetTTML(self, _cmd, ttml);
+    }
+    [[AMCFCoordinator shared] recordTTML:ttml];
+}
+
+static void AMCFInstallHookIfPresent(Class cls, SEL sel, IMP replacement, IMP *origOut) {
+    if (!cls || !sel || !replacement) {
+        return;
+    }
+    if (class_getInstanceMethod(cls, sel) != NULL) {
+        MSHookMessageEx(cls, sel, replacement, origOut);
+    }
+}
+
+%ctor {
+    @autoreleasepool {
+        %init;
+
+        Class qpClass = [AVQueuePlayer class];
+        AMCFInstallHookIfPresent([AVPlayer class],
+                                 @selector(initWithDispatchQueue:),
+                                 (IMP)AMCFHookPlayerInitWithDispatchQueue,
+                                 (IMP *)&AMCFOrigPlayerInitWithDispatchQueue);
+        AMCFInstallHookIfPresent(qpClass,
+                                 @selector(setSupportsAdvanceTimeForOverlappedPlayback:),
+                                 (IMP)AMCFHookQueuePlayerSetSupportsOverlap,
+                                 (IMP *)&AMCFOrigQueuePlayerSetSupportsOverlap);
+        AMCFInstallHookIfPresent(qpClass,
+                                 @selector(mpc_setSupportsAdvanceTimeForOverlappedPlayback:),
+                                 (IMP)AMCFHookQueuePlayerMPCSetSupportsOverlap,
+                                 (IMP *)&AMCFOrigQueuePlayerMPCSetSupportsOverlap);
+
+        Class mpAVItemClass = NSClassFromString(@"MPAVItem");
+        AMCFInstallHookIfPresent(mpAVItemClass,
+                                 @selector(setPlayerItem:),
+                                 (IMP)AMCFHookMPAVItemSetPlayerItem,
+                                 (IMP *)&AMCFOrigMPAVItemSetPlayerItem);
+        AMCFInstallHookIfPresent(mpAVItemClass,
+                                 @selector(replacePlayerItemWithPlayerItem:),
+                                 (IMP)AMCFHookMPAVItemReplacePlayerItem,
+                                 (IMP *)&AMCFOrigMPAVItemReplacePlayerItem);
+        AMCFInstallHookIfPresent(mpAVItemClass,
+                                 @selector(_addObservationsForAVPlayerItem:),
+                                 (IMP)AMCFHookMPAVItemAddObservations,
+                                 (IMP *)&AMCFOrigMPAVItemAddObservations);
+
+        Class mpModelLyricsClass = NSClassFromString(@"MPModelLyrics");
+        AMCFInstallHookIfPresent(mpModelLyricsClass,
+                                 @selector(setTTML:),
+                                 (IMP)AMCFHookMPModelLyricsSetTTML,
+                                 (IMP *)&AMCFOrigMPModelLyricsSetTTML);
+
+        CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
+        CFNotificationCenterAddObserver(darwin,
+                                        NULL,
+                                        AMCFDarwinPrefsChangedCallback,
+                                        (__bridge CFStringRef)AMCFPrefsChangedNotification,
+                                        NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(darwin,
+                                        NULL,
+                                        AMCFDarwinRequestStatusCallback,
+                                        (__bridge CFStringRef)AMCFRequestStatusNotification,
+                                        NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(darwin,
+                                        NULL,
+                                        AMCFDarwinClearLogsCallback,
+                                        (__bridge CFStringRef)AMCFRequestClearLogsNotification,
+                                        NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+
+        [AMCFCoordinator shared];
+    }
+}

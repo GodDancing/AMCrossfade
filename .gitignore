@@ -1,0 +1,24 @@
+# Build artifacts & local toolchain
+.theos/
+packages/
+build/
+obj/
+*.deb
+*.dylib
+*.bundle/
+
+# Local logs, backups & macOS metadata
+.DS_Store
+*.log
+*.ips
+*.crash
+*.bak
+日志/
+
+# Signing & environment files
+.env
+*.p12
+*.cer
+*.key
+*.mobileprovision
+*.pem
