@@ -135,6 +135,25 @@ static void TestTTMLBounds(void) {
     AMCFAssertTrue(!AMCFExtractLyricBoundsFromTTML(@"", &first, &last), "empty TTML returns NO");
     AMCFAssertTrue(!AMCFExtractLyricBoundsFromTTML(@"<tt><body><p begin=\"abc\" end=\"def\"/></body></tt>", &first, &last),
                    "invalid/self-closing TTML returns NO");
+
+    NSString *ttmlCredits =
+        @"<tt><body><div>"
+        @"<p begin=\"00:00:02.000\" end=\"00:00:05.000\">作词：张三</p>"
+        @"<p begin=\"00:00:10.000\" end=\"00:00:15.000\"><span begin=\"00:00:10.000\" end=\"00:00:15.000\">我在制作一个梦</span></p>"
+        @"<p begin=\"00:03:10.000\" end=\"00:03:16.500\">真实最后一句歌词</p>"
+        @"<p begin=\"00:03:20.000\" end=\"00:03:35.000\"><span>创作者：李四</span></p>"
+        @"<p begin=\"00:03:36.000\" end=\"00:03:40.000\">Written by: John Doe</p>"
+        @"<p begin=\"00:03:41.000\" end=\"00:03:50.000\">纯音乐</p>"
+        @"</div></body></tt>";
+    AMCFAssertTrue(AMCFExtractLyricBoundsFromTTML(ttmlCredits, &first, &last), "TTML with credits parses");
+    AMCFAssertTrue(fabs(first - 10.0) < 1e-6, "TTML ignores leading credit and preserves normal lyric starting with 我在制作");
+    AMCFAssertTrue(fabs(last - 196.5) < 1e-6, "TTML ignores trailing 创作者/Written by/纯音乐 lines");
+
+    NSString *tailDiag = AMCFDescribeTTMLTailForDiagnostics(ttmlCredits);
+    AMCFAssertTrue([tailDiag containsString:@"p=6"], "TTML diag reports total timed p count");
+    AMCFAssertTrue([tailDiag containsString:@"skip=4"], "TTML diag reports skipped count");
+    AMCFAssertTrue([tailDiag containsString:@"sw=0"], "TTML diag reports songwriters presence");
+    AMCFAssertTrue([tailDiag containsString:@"S \"创作者：李四\""], "TTML diag includes skipped tail credit");
 }
 
 static void TestSameAlbumSequential(void) {
@@ -253,6 +272,25 @@ static void TestTransitionPlans(void) {
     p = AMCFComputeTransitionPlan(noLyricLong, inDiffAlbum, ctx, cfg);
     AMCFAssertTrue(p.enabled && [p.reason isEqualToString:@"auto-long-duration-fallback"] && fabs(p.duration - 6.5) < 1e-6,
                    "auto-long-duration-fallback");
+
+    // Widened 60s support while preserving 0.45 * duration safety cap
+    cfg.mode = AMCFCrossfadeModeManual;
+    cfg.manualSeconds = 45.0;
+    AMCFTrackInfo *longManualOut = MakeTrack(@"LongManualOut", @"X", @"a1", @"A1", 1, 1, 200.0, -1, -1); // 0.45*200=90
+    p = AMCFComputeTransitionPlan(longManualOut, inDiffAlbum, ctx, cfg);
+    AMCFAssertTrue(p.enabled && fabs(p.duration - 45.0) < 1e-6, "manual 45s allowed up to 60s");
+
+    cfg.manualSeconds = 60.0;
+    AMCFTrackInfo *midManualOut = MakeTrack(@"MidManualOut", @"X", @"a1", @"A1", 1, 1, 100.0, -1, -1); // 0.45*100=45
+    p = AMCFComputeTransitionPlan(midManualOut, inDiffAlbum, ctx, cfg);
+    AMCFAssertTrue(p.enabled && fabs(p.duration - 45.0) < 1e-6, "60s setting still capped by 0.45 * duration");
+
+    cfg.mode = AMCFCrossfadeModeAuto;
+    cfg.autoMaxSeconds = 60.0;
+    cfg.autoDefaultSeconds = 5.0;
+    AMCFTrackInfo *veryLongOut = MakeTrack(@"VeryLongOut", @"X", @"a1", @"A1", 1, 1, 300.0, 5.0, 220.0); // outroTail=80
+    p = AMCFComputeTransitionPlan(veryLongOut, bridgeIn, ctx, cfg); // 6.8 + 72*0.35 = 32.0
+    AMCFAssertTrue(p.enabled && fabs(p.duration - 32.0) < 1e-6, "auto mode can exceed 12s when autoMaxSeconds is 60s");
 
     // Curve helpers roundtrip check
     AMCFAssertTrue(AMCFCurveStyleFromString(AMCFStringForCurveStyle(AMCFCurveStyleLogExp)) == AMCFCurveStyleLogExp,

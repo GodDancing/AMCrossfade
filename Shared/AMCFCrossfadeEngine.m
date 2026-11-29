@@ -230,7 +230,7 @@ AMCFTransitionPlan *AMCFComputeTransitionPlan(AMCFTrackInfo * _Nullable outgoing
         return AMCFDisabledPlan(cfg, @"same-album-sequential");
     }
 
-    double maxAllowed = 12.0;
+    double maxAllowed = 60.0;
     if (outgoing.duration > 0.0) {
         maxAllowed = fmin(maxAllowed, outgoing.duration * 0.45);
     }
@@ -239,7 +239,7 @@ AMCFTransitionPlan *AMCFComputeTransitionPlan(AMCFTrackInfo * _Nullable outgoing
     }
 
     if (cfg.mode == AMCFCrossfadeModeManual) {
-        double dur = AMCFClampDouble(cfg.manualSeconds, 1.0, 12.0);
+        double dur = AMCFClampDouble(cfg.manualSeconds, 1.0, 60.0);
         dur = fmin(dur, maxAllowed);
         if (dur < 1.0) {
             return AMCFDisabledPlan(cfg, @"track-too-short");
@@ -253,8 +253,8 @@ AMCFTransitionPlan *AMCFComputeTransitionPlan(AMCFTrackInfo * _Nullable outgoing
         return plan;
     }
 
-    double autoCap = AMCFClampDouble(cfg.autoMaxSeconds, 3.0, 12.0);
-    double autoDefault = AMCFClampDouble(cfg.autoDefaultSeconds, 1.0, 12.0);
+    double autoCap = AMCFClampDouble(cfg.autoMaxSeconds, 3.0, 60.0);
+    double autoDefault = AMCFClampDouble(cfg.autoDefaultSeconds, 1.0, 60.0);
     double dur = autoDefault;
     NSString *reason = @"auto-default-fallback";
 
@@ -302,7 +302,7 @@ AMCFTransitionPlan *AMCFComputeTransitionPlan(AMCFTrackInfo * _Nullable outgoing
         return AMCFDisabledPlan(cfg, @"track-too-short");
     }
 
-    dur = AMCFClampDouble(round(dur * 100.0) / 100.0, 1.0, 12.0);
+    dur = AMCFClampDouble(round(dur * 100.0) / 100.0, 1.0, 60.0);
 
     AMCFTransitionPlan *plan = [[AMCFTransitionPlan alloc] init];
     plan.enabled = YES;
@@ -365,20 +365,62 @@ static NSString * _Nullable AMCFExtractAttr(NSString *tagText, NSRegularExpressi
     return r.location != NSNotFound ? [tagText substringWithRange:r] : nil;
 }
 
-BOOL AMCFExtractLyricBoundsFromTTML(NSString * _Nullable ttml,
-                                    double * _Nullable outFirstLyricStart,
-                                    double * _Nullable outLastLyricEnd) {
+static BOOL AMCFIsNonVocalCreditOrMarker(NSString *plainText) {
+    if (plainText.length == 0) {
+        return YES;
+    }
+    static NSRegularExpression *zhCreditRegex;
+    static NSRegularExpression *enCreditRegex;
+    static NSRegularExpression *markerRegex;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        zhCreditRegex = [NSRegularExpression regularExpressionWithPattern:
+                         @"^(创作者|词曲|作词|作曲|作詞|编曲|編曲|制作人|制作|混音|母带|录音|监制|出品|发行|演唱|原唱|词|曲)\\s*[:：]"
+                                                               options:0
+                                                                 error:NULL];
+        enCreditRegex = [NSRegularExpression regularExpressionWithPattern:
+                         @"^(written by|lyrics by|music by|composed by|arranged by|produced by|songwriters?)\\b(\\s*[:：]|\\s+)"
+                                                               options:NSRegularExpressionCaseInsensitive
+                                                                 error:NULL];
+        markerRegex = [NSRegularExpression regularExpressionWithPattern:
+                       @"^[\\[\\(（【]?\\s*(instrumental|纯音乐|纯音乐，请欣赏|间奏|尾奏|前奏)\\s*[\\]\\)）】]?$"
+                                                             options:NSRegularExpressionCaseInsensitive
+                                                               error:NULL];
+    });
+
+    NSRange fullRange = NSMakeRange(0, plainText.length);
+    if ([zhCreditRegex firstMatchInString:plainText options:0 range:fullRange] != nil) {
+        return YES;
+    }
+    if ([enCreditRegex firstMatchInString:plainText options:0 range:fullRange] != nil) {
+        return YES;
+    }
+    if ([markerRegex firstMatchInString:plainText options:0 range:fullRange] != nil) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL AMCFParseTTMLInternal(NSString * _Nullable ttml,
+                                  double * _Nullable outFirstLyricStart,
+                                  double * _Nullable outLastLyricEnd,
+                                  NSString * _Nullable * _Nullable outTailDiagnostics) {
     if (ttml.length == 0) {
+        if (outTailDiagnostics) {
+            *outTailDiagnostics = @"empty";
+        }
         return NO;
     }
 
     static NSRegularExpression *pTagRegex;
     static NSRegularExpression *beginRegex;
     static NSRegularExpression *endRegex;
+    static NSRegularExpression *tagStripRegex;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        pTagRegex = [NSRegularExpression regularExpressionWithPattern:@"<p\\b([^>]*)>"
-                                                              options:NSRegularExpressionCaseInsensitive
+        pTagRegex = [NSRegularExpression regularExpressionWithPattern:@"<p\\b((?:[^>/]|/(?!>))*)>(.*?)</p>"
+                                                              options:(NSRegularExpressionCaseInsensitive |
+                                                                       NSRegularExpressionDotMatchesLineSeparators)
                                                                 error:NULL];
         beginRegex = [NSRegularExpression regularExpressionWithPattern:@"\\bbegin\\s*=\\s*[\"']([^\"']+)[\"']"
                                                                options:NSRegularExpressionCaseInsensitive
@@ -386,11 +428,17 @@ BOOL AMCFExtractLyricBoundsFromTTML(NSString * _Nullable ttml,
         endRegex = [NSRegularExpression regularExpressionWithPattern:@"\\bend\\s*=\\s*[\"']([^\"']+)[\"']"
                                                              options:NSRegularExpressionCaseInsensitive
                                                                error:NULL];
+        tagStripRegex = [NSRegularExpression regularExpressionWithPattern:@"<[^>]+>"
+                                                                  options:0
+                                                                    error:NULL];
     });
 
     __block BOOL found = NO;
     __block double minBegin = INFINITY;
     __block double maxEnd = -1.0;
+    __block NSUInteger totalP = 0;
+    __block NSUInteger skippedCount = 0;
+    NSMutableArray<NSString *> *tailWindow = outTailDiagnostics ? [NSMutableArray arrayWithCapacity:4] : nil;
 
     [pTagRegex enumerateMatchesInString:ttml
                                 options:0
@@ -398,14 +446,11 @@ BOOL AMCFExtractLyricBoundsFromTTML(NSString * _Nullable ttml,
                              usingBlock:^(NSTextCheckingResult *result, NSMatchingFlags flags, BOOL *stop) {
         (void)flags;
         (void)stop;
-        if (result.numberOfRanges < 2) {
+        if (result.numberOfRanges < 3) {
             return;
         }
         NSString *attrs = [ttml substringWithRange:[result rangeAtIndex:1]];
         if (attrs.length == 0 || [attrs hasSuffix:@"/"]) {
-            return;
-        }
-        if ([attrs rangeOfString:@"Instrumental" options:NSCaseInsensitiveSearch].location != NSNotFound) {
             return;
         }
         NSString *beginStr = AMCFExtractAttr(attrs, beginRegex);
@@ -415,7 +460,24 @@ BOOL AMCFExtractLyricBoundsFromTTML(NSString * _Nullable ttml,
         }
         double b = AMCFParseTTMLTimestamp(beginStr);
         double e = AMCFParseTTMLTimestamp(endStr);
-        if (b >= 0.0 && e > b) {
+        if (b < 0.0 || e <= b) {
+            return;
+        }
+
+        totalP++;
+        NSString *innerXML = [ttml substringWithRange:[result rangeAtIndex:2]];
+        NSString *stripped = [tagStripRegex stringByReplacingMatchesInString:innerXML
+                                                                     options:0
+                                                                       range:NSMakeRange(0, innerXML.length)
+                                                                withTemplate:@""];
+        NSString *plainText = [stripped stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+
+        BOOL isCreditAttr = ([attrs rangeOfString:@"Instrumental" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                             [attrs rangeOfString:@"Credit" options:NSCaseInsensitiveSearch].location != NSNotFound);
+        BOOL skipped = isCreditAttr || AMCFIsNonVocalCreditOrMarker(plainText);
+        if (skipped) {
+            skippedCount++;
+        } else {
             found = YES;
             if (b < minBegin) {
                 minBegin = b;
@@ -424,7 +486,30 @@ BOOL AMCFExtractLyricBoundsFromTTML(NSString * _Nullable ttml,
                 maxEnd = e;
             }
         }
+
+        if (tailWindow) {
+            NSString *cleanSnippet = [[plainText stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
+                                      stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
+            if (cleanSnippet.length > 24) {
+                cleanSnippet = [[cleanSnippet substringToIndex:24] stringByAppendingString:@"..."];
+            }
+            NSString *entry = [NSString stringWithFormat:@"[%.1f-%.1f %@ \"%@\"]",
+                               b, e, skipped ? @"S" : @"K", cleanSnippet];
+            [tailWindow addObject:entry];
+            if (tailWindow.count > 3) {
+                [tailWindow removeObjectAtIndex:0];
+            }
+        }
     }];
+
+    if (outTailDiagnostics) {
+        BOOL hasSongwriters = ([ttml rangeOfString:@"<songwriters" options:NSCaseInsensitiveSearch].location != NSNotFound);
+        *outTailDiagnostics = [NSString stringWithFormat:@"p=%lu skip=%lu sw=%d tail=[%@]",
+                               (unsigned long)totalP,
+                               (unsigned long)skippedCount,
+                               hasSongwriters ? 1 : 0,
+                               [tailWindow componentsJoinedByString:@", "]];
+    }
 
     if (!found || !isfinite(minBegin) || maxEnd <= 0.0) {
         return NO;
@@ -436,4 +521,16 @@ BOOL AMCFExtractLyricBoundsFromTTML(NSString * _Nullable ttml,
         *outLastLyricEnd = maxEnd;
     }
     return YES;
+}
+
+BOOL AMCFExtractLyricBoundsFromTTML(NSString * _Nullable ttml,
+                                    double * _Nullable outFirstLyricStart,
+                                    double * _Nullable outLastLyricEnd) {
+    return AMCFParseTTMLInternal(ttml, outFirstLyricStart, outLastLyricEnd, NULL);
+}
+
+NSString *AMCFDescribeTTMLTailForDiagnostics(NSString * _Nullable ttml) {
+    NSString *diag = nil;
+    AMCFParseTTMLInternal(ttml, NULL, NULL, &diag);
+    return diag ?: @"";
 }

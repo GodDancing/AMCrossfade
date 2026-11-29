@@ -9,7 +9,7 @@
 #define AMCF_HAS_ROOTHIDE 0
 #endif
 
-NSString * const AMCFModuleVersion = @"1.0.10";
+NSString * const AMCFModuleVersion = @"1.0.15";
 
 NSString *AMCFModuleBuildTimestamp(void) {
     return [NSString stringWithFormat:@"%s %s", __DATE__, __TIME__];
@@ -213,17 +213,17 @@ AMCFSettingsState *AMCFLoadSettingsState(void) {
 
     id manualVal = prefs[AMCFKeyManualSeconds];
     if ([manualVal respondsToSelector:@selector(doubleValue)]) {
-        settings.manualSeconds = AMCFClampDouble([manualVal doubleValue], 1.0, 12.0);
+        settings.manualSeconds = AMCFClampDouble([manualVal doubleValue], 1.0, 60.0);
     }
 
     id autoMaxVal = prefs[AMCFKeyAutoMaxSeconds];
     if ([autoMaxVal respondsToSelector:@selector(doubleValue)]) {
-        settings.autoMaxSeconds = AMCFClampDouble([autoMaxVal doubleValue], 3.0, 12.0);
+        settings.autoMaxSeconds = AMCFClampDouble([autoMaxVal doubleValue], 3.0, 60.0);
     }
 
     id autoDefaultVal = prefs[AMCFKeyAutoDefaultSeconds];
     if ([autoDefaultVal respondsToSelector:@selector(doubleValue)]) {
-        settings.autoDefaultSeconds = AMCFClampDouble([autoDefaultVal doubleValue], 1.0, 12.0);
+        settings.autoDefaultSeconds = AMCFClampDouble([autoDefaultVal doubleValue], 1.0, 60.0);
     }
 
     settings.curveStyle = AMCFCurveStyleFromString(prefs[AMCFKeyCurveStyle]);

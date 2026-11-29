@@ -88,6 +88,8 @@ BOOL AMCFExtractLyricBoundsFromTTML(NSString * _Nullable ttml,
                                     double * _Nullable outFirstLyricStart,
                                     double * _Nullable outLastLyricEnd);
 
+NSString *AMCFDescribeTTMLTailForDiagnostics(NSString * _Nullable ttml);
+
 #ifdef __cplusplus
 }
 #endif

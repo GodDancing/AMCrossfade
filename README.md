@@ -7,7 +7,7 @@
 ![platform](https://img.shields.io/badge/platform-iOS%2016.5-2f6f9f)
 ![arch](https://img.shields.io/badge/arch-arm64%20%7C%20arm64e-2f6f9f)
 ![jailbreak](https://img.shields.io/badge/jailbreak-roothide-4f7f5f)
-![version](https://img.shields.io/badge/version-1.0.10-7a5c9e)
+![version](https://img.shields.io/badge/version-1.0.15-7a5c9e)
 ![license](https://img.shields.io/badge/license-GPL--3.0-2f6f9f)
 
 **Apple Music 交叉渐入渐出模块**：将高版本系统的交叉渐入渐出（Crossfade）功能移植至 iOS 16.5（roothide 越狱环境）原生 Apple Music（`com.apple.Music`），支持**自动分析**与**手动模式**，并提供**四种切歌渐变曲线**，带来顺滑自然的连续听歌体验。
@@ -17,8 +17,8 @@
 ## 核心特性
 
 - **双模式切换**
-  - **自动（智能）模式**：结合 `MPModelLyrics` 解析出的 TTML 歌词首句 / 尾句时间边界与曲目时长，动态分析并计算最佳交叉渐入渐出秒数（支持自定义上限 `3.0 – 12.0s` 与基准 `1.0 – 12.0s`）。
-  - **手动（固定）模式**：使用固定过渡时长（`1.0 – 12.0s`），稳定控制每一首曲目的衔接节奏。
+  - **自动（智能）模式**：结合 `MPModelLyrics` 解析出的 TTML 歌词首句 / 尾句时间边界与曲目时长，动态分析并计算最佳交叉渐入渐出秒数（支持自定义上限 `3.0 – 60.0s` 与基准 `1.0 – 60.0s`）。
+  - **手动（固定）模式**：使用固定过渡时长（`1.0 – 60.0s`），稳定控制每一首曲目的衔接节奏。
 - **四种切歌渐变曲线**
   - **等功率平滑（macOS 原生）**：优先激活系统底层 `EqualPower` 斜坡模式，不可用时回退至高精度 24 段正弦 / 余弦等功率曲线，过渡音量最均衡。
   - **对数 / 指数（动态感）**：前段收尾更快、后段推入更有层次，适合节奏感较强的曲目。
@@ -52,7 +52,7 @@
 | 支持架构 | `arm64`、`arm64e` |
 | 注入目标 | Apple Music (`com.apple.Music`) |
 | 包 ID | `com.goddancing.amcrossfade` |
-| 当前版本 | `1.0.10` |
+| 当前版本 | `1.0.15` |
 | 开源协议 | GPL-3.0 |
 
 ---

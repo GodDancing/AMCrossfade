@@ -135,7 +135,7 @@
     id minProp = [specifier propertyForKey:PSControlMinimumKey];
     id maxProp = [specifier propertyForKey:PSControlMaximumKey];
     double minVal = [minProp respondsToSelector:@selector(doubleValue)] ? [minProp doubleValue] : 1.0;
-    double maxVal = [maxProp respondsToSelector:@selector(doubleValue)] ? [maxProp doubleValue] : 12.0;
+    double maxVal = [maxProp respondsToSelector:@selector(doubleValue)] ? [maxProp doubleValue] : 60.0;
 
     id target = self.cellTarget ?: specifier.target;
     id rawVal = [target respondsToSelector:@selector(readPreferenceValue:)]
@@ -234,7 +234,7 @@ static void AMCFPrefStatusUpdatedCallback(CFNotificationCenterRef center,
     double minVal = [minProp respondsToSelector:@selector(doubleValue)]
         ? [minProp doubleValue]
         : ([key isEqualToString:AMCFKeyAutoMaxSeconds] ? 3.0 : 1.0);
-    double maxVal = [maxProp respondsToSelector:@selector(doubleValue)] ? [maxProp doubleValue] : 12.0;
+    double maxVal = [maxProp respondsToSelector:@selector(doubleValue)] ? [maxProp doubleValue] : 60.0;
     id curObj = [self readPreferenceValue:specifier];
     double currentVal = [curObj respondsToSelector:@selector(doubleValue)] ? [curObj doubleValue] : minVal;
 
@@ -489,7 +489,7 @@ static void AMCFPrefStatusUpdatedCallback(CFNotificationCenterRef center,
         [key isEqualToString:AMCFKeyAutoDefaultSeconds]) {
         double d = [value respondsToSelector:@selector(doubleValue)] ? [value doubleValue] : 5.0;
         double minVal = [key isEqualToString:AMCFKeyAutoMaxSeconds] ? 3.0 : 1.0;
-        d = AMCFClampDouble(d, minVal, 12.0);
+        d = AMCFClampDouble(d, minVal, 60.0);
         d = round(d * 10.0) / 10.0;
         return @(d);
     }
@@ -505,7 +505,7 @@ static void AMCFPrefStatusUpdatedCallback(CFNotificationCenterRef center,
         [key isEqualToString:AMCFKeyAutoDefaultSeconds]) {
         double raw = [value respondsToSelector:@selector(doubleValue)] ? [value doubleValue] : 5.0;
         double minVal = [key isEqualToString:AMCFKeyAutoMaxSeconds] ? 3.0 : 1.0;
-        double snapped = round(AMCFClampDouble(raw, minVal, 12.0) * 10.0) / 10.0;
+        double snapped = round(AMCFClampDouble(raw, minVal, 60.0) * 10.0) / 10.0;
         normalizedValue = @(snapped);
     }
 

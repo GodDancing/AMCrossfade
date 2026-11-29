@@ -1,6 +1,6 @@
 Package: com.goddancing.amcrossfade
 Name: Crossfade
-Version: 1.0.10
+Version: 1.0.15
 Architecture: iphoneos-arm64e
 Description: Apple Music 交叉渐入渐出模块：移植高系统版本的交叉渐入渐出功能，支持自动分析和手动模式，四种切歌渐变曲线
 Maintainer: goddancing

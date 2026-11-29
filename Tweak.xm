@@ -66,6 +66,163 @@
 - (MPRepeatType)musicRepeatType;
 @end
 
+@protocol AMCFStoreLyricsResponseProtocol <NSObject>
+@optional
+- (nullable NSString *)lyricsContent;
+- (nullable NSString *)TTML;
+- (nullable id)lyrics;
+@end
+
+static NSString * _Nullable AMCFExtractTTMLFromLyricsResponse(id _Nullable response) {
+    if (!response) {
+        return nil;
+    }
+    if ([response isKindOfClass:[NSString class]]) {
+        return (NSString *)response;
+    }
+    @try {
+        if ([response respondsToSelector:@selector(TTML)]) {
+            id val = [response TTML];
+            if ([val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0) {
+                return (NSString *)val;
+            }
+        }
+        if ([response respondsToSelector:@selector(lyricsContent)]) {
+            id val = [response lyricsContent];
+            if ([val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0) {
+                return (NSString *)val;
+            }
+        }
+        if ([response respondsToSelector:@selector(lyrics)]) {
+            id nested = [response lyrics];
+            if ([nested isKindOfClass:[NSString class]] && [(NSString *)nested length] > 0) {
+                return (NSString *)nested;
+            }
+            if (nested && [nested respondsToSelector:@selector(TTML)]) {
+                id val = [nested TTML];
+                if ([val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0) {
+                    return (NSString *)val;
+                }
+            }
+            if (nested && [nested respondsToSelector:@selector(lyricsContent)]) {
+                id val = [nested lyricsContent];
+                if ([val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0) {
+                    return (NSString *)val;
+                }
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    return nil;
+}
+
+@protocol AMCFStoreLyricsRequestProtocol <NSObject>
+@optional
+- (void)setSong:(nullable id)song;
+- (nullable NSOperation *)newOperationWithResponseHandler:(void (^)(id<AMCFStoreLyricsResponseProtocol> _Nullable response, NSError * _Nullable error))handler;
+@end
+
+@protocol AMCFStoreLyricsRequestOperationProtocol <NSObject>
+@optional
+- (void)setSongAdamID:(long long)adamID;
+- (void)setResponseHandler:(void (^)(id<AMCFStoreLyricsResponseProtocol> _Nullable response, NSError * _Nullable error))handler;
+@end
+
+@protocol AMCFStoreIdentifierObjectProtocol <NSObject>
+@optional
+- (long long)storeItemInt64ID;
+- (long long)storeSubscriptionAdamID;
+- (nullable id)identifiers;
+- (nullable id)universalStore;
+- (long long)subscriptionAdamID;
+- (long long)adamID;
+- (long long)purchasedAdamID;
+@end
+
+static id _Nullable AMCFExtractModelSongFromMPAVItem(id mpItem) {
+    if (!mpItem || ![mpItem respondsToSelector:@selector(modelGenericObject)]) {
+        return nil;
+    }
+    @try {
+        id genericObj = [mpItem modelGenericObject];
+        if (!genericObj) {
+            return nil;
+        }
+        Class songCls = NSClassFromString(@"MPModelSong");
+        if ([genericObj respondsToSelector:@selector(song)]) {
+            id song = ((id (*)(id, SEL))objc_msgSend)(genericObj, @selector(song));
+            if (song && (!songCls || [song isKindOfClass:songCls])) {
+                return song;
+            }
+        }
+        if ([genericObj respondsToSelector:@selector(anyObject)]) {
+            id anyObj = ((id (*)(id, SEL))objc_msgSend)(genericObj, @selector(anyObject));
+            if (anyObj) {
+                if (!songCls || [anyObj isKindOfClass:songCls]) {
+                    return anyObj;
+                }
+                if ([anyObj respondsToSelector:@selector(song)]) {
+                    id nested = ((id (*)(id, SEL))objc_msgSend)(anyObj, @selector(song));
+                    if (nested && [nested isKindOfClass:songCls]) {
+                        return nested;
+                    }
+                }
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    return nil;
+}
+
+static long long AMCFExtractAdamIDFromMPAVItem(id mpItem) {
+    if (!mpItem) {
+        return 0;
+    }
+    @try {
+        if ([mpItem respondsToSelector:@selector(storeItemInt64ID)]) {
+            long long v = ((long long (*)(id, SEL))objc_msgSend)(mpItem, @selector(storeItemInt64ID));
+            if (v > 0) {
+                return v;
+            }
+        }
+        if ([mpItem respondsToSelector:@selector(storeSubscriptionAdamID)]) {
+            long long v = ((long long (*)(id, SEL))objc_msgSend)(mpItem, @selector(storeSubscriptionAdamID));
+            if (v > 0) {
+                return v;
+            }
+        }
+        id song = AMCFExtractModelSongFromMPAVItem(mpItem);
+        if (song && [song respondsToSelector:@selector(identifiers)]) {
+            id ident = ((id (*)(id, SEL))objc_msgSend)(song, @selector(identifiers));
+            if (ident && [ident respondsToSelector:@selector(universalStore)]) {
+                id uni = ((id (*)(id, SEL))objc_msgSend)(ident, @selector(universalStore));
+                if (uni) {
+                    if ([uni respondsToSelector:@selector(subscriptionAdamID)]) {
+                        long long v = ((long long (*)(id, SEL))objc_msgSend)(uni, @selector(subscriptionAdamID));
+                        if (v > 0) {
+                            return v;
+                        }
+                    }
+                    if ([uni respondsToSelector:@selector(adamID)]) {
+                        long long v = ((long long (*)(id, SEL))objc_msgSend)(uni, @selector(adamID));
+                        if (v > 0) {
+                            return v;
+                        }
+                    }
+                    if ([uni respondsToSelector:@selector(purchasedAdamID)]) {
+                        long long v = ((long long (*)(id, SEL))objc_msgSend)(uni, @selector(purchasedAdamID));
+                        if (v > 0) {
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    return 0;
+}
+
 // MARK: - State Models
 
 @interface AMCFItemState : NSObject
@@ -234,6 +391,8 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
     NSMapTable<AVPlayerItem *, id> *_playerItemToMPItem;
     NSMutableDictionary<NSString *, AMCFLyricBoundsEntry *> *_lyricCache;
     NSMutableArray<NSString *> *_lyricCacheOrder;
+    NSMutableSet<NSString *> *_lyricsPrefetchAttempted;
+    NSOperationQueue *_lyricsPrefetchQueue;
     NSLock *_cacheLock;
     NSMutableArray<NSString *> *_logRing;
     NSDateFormatter *_logDateFormatter;
@@ -286,6 +445,10 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
         _playerItemToMPItem = [NSMapTable weakToWeakObjectsMapTable];
         _lyricCache = [NSMutableDictionary dictionary];
         _lyricCacheOrder = [NSMutableArray array];
+        _lyricsPrefetchAttempted = [NSMutableSet set];
+        _lyricsPrefetchQueue = [[NSOperationQueue alloc] init];
+        _lyricsPrefetchQueue.maxConcurrentOperationCount = 2;
+        _lyricsPrefetchQueue.qualityOfService = NSQualityOfServiceUtility;
         _cacheLock = [[NSLock alloc] init];
         _logRing = [NSMutableArray array];
         _logDateFormatter = [[NSDateFormatter alloc] init];
@@ -466,6 +629,113 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
     return entry;
 }
 
+- (void)prefetchLyricsIfNeededForPlayerItem:(nullable AVPlayerItem *)item info:(nullable AMCFTrackInfo *)info {
+    if (!_settings.enabled || _settings.mode != AMCFCrossfadeModeAuto || !item || !info) {
+        return;
+    }
+    if (info.lastLyricEnd > 0.0) {
+        return;
+    }
+    NSString *key = [self cacheKeyForTitle:info.title artist:info.artist];
+    if (key.length == 0) {
+        return;
+    }
+    if ([self cachedLyricBoundsForTitle:info.title artist:info.artist] != nil) {
+        return;
+    }
+
+    [_cacheLock lock];
+    BOOL alreadyAttempted = [_lyricsPrefetchAttempted containsObject:key];
+    id mpItem = [_playerItemToMPItem objectForKey:item];
+    if (!alreadyAttempted && mpItem) {
+        if (_lyricsPrefetchAttempted.count >= 256) {
+            [_lyricsPrefetchAttempted removeAllObjects];
+        }
+        [_lyricsPrefetchAttempted addObject:key];
+    }
+    [_cacheLock unlock];
+
+    if (alreadyAttempted || !mpItem) {
+        return;
+    }
+
+    long long adamID = AMCFExtractAdamIDFromMPAVItem(mpItem);
+    Class opClass = NSClassFromString(@"MPStoreLyricsRequestOperation");
+    if (adamID <= 0 || !opClass) {
+        [self appendLog:[NSString stringWithFormat:@"TTML_PREFETCH_MISS key=%@ adamID=%lld err=no-adam-id-or-op",
+                         key, adamID]
+                  force:YES];
+        return;
+    }
+
+    NSOperation<AMCFStoreLyricsRequestOperationProtocol> *op = [[opClass alloc] init];
+    if (![op respondsToSelector:@selector(setSongAdamID:)] ||
+        ![op respondsToSelector:@selector(setResponseHandler:)]) {
+        [self appendLog:[NSString stringWithFormat:@"TTML_PREFETCH_MISS key=%@ adamID=%lld err=missing-op-selectors",
+                         key, adamID]
+                  force:YES];
+        return;
+    }
+
+    double expectedDuration = info.duration;
+    [op setSongAdamID:adamID];
+
+    __weak typeof(self) weakSelf = self;
+    [op setResponseHandler:^(id<AMCFStoreLyricsResponseProtocol> response, NSError *error) {
+        NSString *ttml = AMCFExtractTTMLFromLyricsResponse(response);
+        if (ttml.length == 0) {
+            NSString *clsName = response ? (NSStringFromClass([response class]) ?: @"unknown") : @"nil";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf appendLog:[NSString stringWithFormat:@"TTML_PREFETCH_MISS key=%@ adamID=%lld cls=%@ err=%@",
+                                     key, adamID, clsName, error.localizedDescription ?: @"empty"]
+                              force:YES];
+            });
+            return;
+        }
+
+        NSString *ttmlCopy = [ttml copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            double firstStart = -1.0;
+            double lastEnd = -1.0;
+            BOOL ok = AMCFExtractLyricBoundsFromTTML(ttmlCopy, &firstStart, &lastEnd);
+            NSString *tailDiag = AMCFDescribeTTMLTailForDiagnostics(ttmlCopy);
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) {
+                    return;
+                }
+                if (!ok || lastEnd <= 0.0) {
+                    [strongSelf appendLog:[NSString stringWithFormat:@"TTML_PREFETCH_MISS key=%@ adamID=%lld err=unparsed %@",
+                                           key, adamID, tailDiag]
+                                    force:YES];
+                    return;
+                }
+                if (expectedDuration > 0.0 && lastEnd > expectedDuration + 10.0) {
+                    [strongSelf appendLog:[NSString stringWithFormat:@"TTML_PREFETCH_MISMATCH key=%@ adamID=%lld last=%.2fs dur=%.1fs",
+                                           key, adamID, lastEnd, expectedDuration]
+                                    force:YES];
+                    return;
+                }
+                [strongSelf storeLyricBoundsFirst:firstStart last:lastEnd forKey:key];
+                for (AVQueuePlayer *p in [strongSelf->_players allObjects]) {
+                    for (AVPlayerItem *it in p.items) {
+                        AMCFGetItemState(it).trackInfoDirty = YES;
+                    }
+                }
+                strongSelf->_lastLoggedPairKey = nil;
+                [strongSelf appendLog:[NSString stringWithFormat:@"TTML_TAIL[prefetch] key=%@ adamID=%lld first=%.2fs last=%.2fs %@",
+                                       key, adamID, firstStart, lastEnd, tailDiag]
+                                force:YES];
+                [strongSelf scheduleEvaluateForReason:@"ttml-prefetched"];
+                [strongSelf scheduleStatusSnapshotFlushAfter:0.6];
+            });
+        });
+    }];
+
+    [_lyricsPrefetchQueue addOperation:op];
+}
+
 - (void)recordTTML:(nullable NSString *)ttml {
     if (ttml.length == 0) {
         return;
@@ -477,6 +747,7 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
         if (!AMCFExtractLyricBoundsFromTTML(ttmlCopy, &firstStart, &lastEnd)) {
             return;
         }
+        NSString *tailDiag = AMCFDescribeTTMLTailForDiagnostics(ttmlCopy);
 
         dispatch_async(dispatch_get_main_queue(), ^{
         NSString *title = nil;
@@ -516,8 +787,11 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
                     AMCFGetItemState(it).trackInfoDirty = YES;
                 }
             }
-            [self appendLog:[NSString stringWithFormat:@"ttml bounds key=%@ first=%.2fs last=%.2fs", key, firstStart, lastEnd] force:NO];
+            [self appendLog:[NSString stringWithFormat:@"TTML_TAIL[setTTML] key=%@ first=%.2fs last=%.2fs %@",
+                             key, firstStart, lastEnd, tailDiag]
+                      force:YES];
             [self scheduleEvaluateForReason:@"ttml-updated"];
+            [self scheduleStatusSnapshotFlushAfter:0.6];
         }
         });
     });
@@ -755,7 +1029,16 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
                                 info.firstLyricStart = firstStart;
                                 info.lastLyricEnd = lastEnd;
                                 NSString *key = [self cacheKeyForTitle:info.title artist:info.artist];
+                                AMCFLyricBoundsEntry *existing = [self cachedLyricBoundsForTitle:info.title artist:info.artist];
+                                BOOL shouldLog = (lastEnd > 0.0 && (!existing || fabs(existing.lastLyricEnd - lastEnd) > 0.05));
                                 [self storeLyricBoundsFirst:firstStart last:lastEnd forKey:key];
+                                if (shouldLog) {
+                                    NSString *tailDiag = AMCFDescribeTTMLTailForDiagnostics(ttml);
+                                    [self appendLog:[NSString stringWithFormat:@"TTML_TAIL[model] key=%@ first=%.2fs last=%.2fs %@",
+                                                     key.length > 0 ? key : @"-", firstStart, lastEnd, tailDiag]
+                                              force:YES];
+                                    [self scheduleStatusSnapshotFlushAfter:0.6];
+                                }
                             }
                         }
                     }
@@ -1484,6 +1767,10 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
 
     AMCFTrackInfo *outInfo = [self buildTrackInfoForPlayerItem:outgoing];
     AMCFTrackInfo *inInfo = incoming ? [self buildTrackInfoForPlayerItem:incoming] : nil;
+    [self prefetchLyricsIfNeededForPlayerItem:outgoing info:outInfo];
+    if (incoming && inInfo) {
+        [self prefetchLyricsIfNeededForPlayerItem:incoming info:inInfo];
+    }
     AMCFPlaybackContext *ctx = [self currentPlaybackContextForPlayer:player];
     AMCFTransitionPlan *plan = AMCFComputeTransitionPlan(outInfo, inInfo, ctx, _settings);
 
@@ -1504,12 +1791,15 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
         if (![_lastLoggedPairKey isEqualToString:pairKey]) {
             _lastLoggedPairKey = pairKey;
             double pairSched = plan.enabled ? MAX(0.0, outInfo.duration - plan.duration) : 0.0;
-            [self appendLog:[NSString stringWithFormat:@"PAIR out=«%@»(dur=%.1fs,stream=%d,fmt=%@,buf=%.1fs) -> in=«%@»(dur=%.1fs,stream=%d,fmt=%@,status=%ld,buf=%.1fs) | nativeCanOverlap=%d | plan=%.1fs@%.1fs",
+            [self appendLog:[NSString stringWithFormat:@"PAIR out=«%@»(dur=%.1fs,stream=%d,fmt=%@,buf=%.1fs) -> in=«%@»(dur=%.1fs,stream=%d,fmt=%@,status=%ld,buf=%.1fs) | nativeCanOverlap=%d | plan=%.1fs@%.1fs | reason=%@ outLyricEnd=%.1fs inLyricStart=%.1fs",
                              _lastOutgoingTitle, outInfo.duration, AMCFIsItemStreaming(outgoing), AMCFAudioFormatTag(outgoing), AMCFLoadedBufferDuration(outgoing),
                              _lastIncomingTitle, inInfo.duration, AMCFIsItemStreaming(incoming), AMCFAudioFormatTag(incoming), (long)incoming.status, AMCFLoadedBufferDuration(incoming),
                              nativeCanOverlap,
                              plan.enabled ? plan.duration : 0.0,
-                             pairSched]
+                             pairSched,
+                             plan.reason ?: @"unknown",
+                             outInfo.lastLyricEnd,
+                             inInfo.firstLyricStart]
                       force:YES];
             [self scheduleStatusSnapshotFlushAfter:0.6];
         }
