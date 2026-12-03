@@ -21,6 +21,7 @@ extern NSString * const AMCFKeyManualSeconds;
 extern NSString * const AMCFKeyAutoMaxSeconds;
 extern NSString * const AMCFKeyAutoDefaultSeconds;
 extern NSString * const AMCFKeyCurveStyle;
+extern NSString * const AMCFKeyAtmosPolicy;
 extern NSString * const AMCFKeySkipSameAlbumSequential;
 extern NSString * const AMCFKeyDebugLogging;
 
@@ -31,6 +32,10 @@ extern NSString * const AMCFCurveEqualPowerValue;
 extern NSString * const AMCFCurveLogExpValue;
 extern NSString * const AMCFCurveSCurveValue;
 extern NSString * const AMCFCurveLinearValue;
+
+extern NSString * const AMCFAtmosSkipMismatchValue;
+extern NSString * const AMCFAtmosOptimizeKeepValue;
+extern NSString * const AMCFAtmosForceStereoValue;
 
 extern NSString * const AMCFPrefsChangedNotification;
 extern NSString * const AMCFRequestStatusNotification;
@@ -46,6 +51,10 @@ AMCFSettingsState *AMCFLoadSettingsState(void);
 NSString *AMCFStringForCurveStyle(AMCFCurveStyle style);
 AMCFCurveStyle AMCFCurveStyleFromString(NSString * _Nullable value);
 NSString *AMCFDisplayNameForCurveStyle(AMCFCurveStyle style);
+
+NSString *AMCFStringForAtmosPolicy(AMCFAtmosPolicy policy);
+AMCFAtmosPolicy AMCFAtmosPolicyFromString(NSString * _Nullable value);
+NSString *AMCFDisplayNameForAtmosPolicy(AMCFAtmosPolicy policy);
 
 BOOL AMCFWriteStatusSnapshot(NSString *snapshot);
 NSString * _Nullable AMCFReadStatusSnapshot(void);

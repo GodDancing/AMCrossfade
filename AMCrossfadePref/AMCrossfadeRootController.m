@@ -399,7 +399,11 @@ static void AMCFPrefStatusUpdatedCallback(CFNotificationCenterRef center,
         [footer appendFormat:@"%@\n", playerLine];
     }
     [footer appendFormat:@"最近判定：%@\n", summary];
+#if defined(AMCF_ROOTLESS) && AMCF_ROOTLESS
+    [footer appendFormat:@"Crossfade v%@ (rootless · %@)", AMCFModuleVersion, AMCFModuleBuildTimestamp()];
+#else
     [footer appendFormat:@"Crossfade v%@ (roothide · %@)", AMCFModuleVersion, AMCFModuleBuildTimestamp()];
+#endif
     return [footer copy];
 }
 
@@ -439,6 +443,7 @@ static void AMCFPrefStatusUpdatedCallback(CFNotificationCenterRef center,
                 [specID isEqualToString:@"AMCFAutoDefaultSeconds"] ||
                 [specID isEqualToString:@"AMCFGroupAdvanced"] ||
                 [specID isEqualToString:@"AMCFCurveStyle"] ||
+                [specID isEqualToString:@"AMCFAtmosPolicy"] ||
                 [specID isEqualToString:@"AMCFSkipSameAlbum"]) {
                 continue;
             }
@@ -646,6 +651,7 @@ static void AMCFPrefStatusUpdatedCallback(CFNotificationCenterRef center,
     AMCFWritePreferenceValue(AMCFKeyAutoMaxSeconds, @8.0);
     AMCFWritePreferenceValue(AMCFKeyAutoDefaultSeconds, @5.0);
     AMCFWritePreferenceValue(AMCFKeyCurveStyle, AMCFCurveEqualPowerValue);
+    AMCFWritePreferenceValue(AMCFKeyAtmosPolicy, AMCFAtmosSkipMismatchValue);
     AMCFWritePreferenceValue(AMCFKeySkipSameAlbumSequential, @YES);
     AMCFWritePreferenceValue(AMCFKeyDebugLogging, @NO);
 

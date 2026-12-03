@@ -1,3 +1,4 @@
+#import <AudioToolbox/AudioToolbox.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
@@ -32,6 +33,34 @@
 - (CMTime)advanceTimeForOverlappedPlayback;
 - (void)setAdvanceTimeForOverlappedPlayback:(CMTime)advanceTime;
 - (BOOL)advanceTimeForOverlappedPlaybackWasSet;
+- (BOOL)isRenderingSpatialAudio;
+- (BOOL)autoSwitchAtmosStreamVariants;
+- (void)setAutoSwitchAtmosStreamVariants:(BOOL)flag;
+@end
+
+@protocol AMCFPlayerAudioFormatProtocol <NSObject>
+@optional
+- (BOOL)isSpatialized;
+- (BOOL)isMultiChannel;
+- (unsigned int)codec;
+- (long long)sampleRate;
+- (NSInteger)tier;
+- (unsigned int)channelLayout;
+@end
+
+@protocol AMCFPlayerAudioFormatSelectionProtocol <NSObject>
+@optional
+- (nullable id<AMCFPlayerAudioFormatProtocol>)format;
+@end
+
+@protocol AMCFModelGenericAVItemAudioProtocol <NSObject>
+@optional
+- (nullable id<AMCFPlayerAudioFormatProtocol>)activeFormat;
+- (nullable id<AMCFPlayerAudioFormatProtocol>)preferredFormat;
+- (nullable id<AMCFPlayerAudioFormatSelectionProtocol>)preferredAudioAssetTypeSelection;
+- (nullable NSArray *)availableSortedFormats;
+- (nullable NSArray *)alternateFormats;
+- (void)configureAVPlayerItemWithAudioFormat:(nullable id)format forceSpatial:(BOOL)forceSpatial;
 @end
 
 @interface AVMutableAudioMixInputParameters (AMCFPrivate)
@@ -242,6 +271,12 @@ static long long AMCFExtractAdamIDFromMPAVItem(id mpItem) {
 @property (nonatomic, strong, nullable) AMCFTrackInfo *cachedTrackInfo;
 @property (nonatomic, assign) double cachedTrackDuration;
 @property (nonatomic, assign) BOOL trackInfoDirty;
+@property (nonatomic, assign) BOOL tweakOverrodeSpatialization;
+@property (nonatomic, assign) AVAudioSpatializationFormats savedSpatializationFormats;
+@property (nonatomic, assign) BOOL tweakConfiguredStereoFormat;
+@property (nonatomic, assign) BOOL tweakDisabledAtmosVariantSwitch;
+@property (nonatomic, assign) BOOL tweakBoostedForwardBuffer;
+@property (nonatomic, assign) double savedForwardBufferDuration;
 @property (nonatomic, copy, nullable) NSString *appliedSignature;
 @end
 
@@ -285,6 +320,179 @@ static BOOL AMCFIsItemStreaming(AVPlayerItem *item) {
         return ((BOOL (*)(id, SEL))objc_msgSend)(asset, @selector(_isStreaming));
     }
     return NO;
+}
+
+static inline FourCharCode AMCFFourCC(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    return ((FourCharCode)a << 24) | ((FourCharCode)b << 16) | ((FourCharCode)c << 8) | (FourCharCode)d;
+}
+
+static BOOL AMCFIsDolbyOrMultichannelCodec(FourCharCode code) {
+    return (code == AMCFFourCC('e', 'c', '-', '3') ||
+            code == AMCFFourCC('a', 'c', '-', '3') ||
+            code == AMCFFourCC('a', 'c', '-', '4') ||
+            code == AMCFFourCC('q', 'a', 'c', '3') ||
+            code == AMCFFourCC('m', 'l', 'p', 'a'));
+}
+
+static BOOL AMCFIsAudioFormatSpatial(id _Nullable fmt) {
+    if (!fmt) {
+        return NO;
+    }
+    @try {
+        if ([fmt respondsToSelector:@selector(isSpatialized)] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(fmt, @selector(isSpatialized))) {
+            return YES;
+        }
+        if ([fmt respondsToSelector:@selector(isMultiChannel)] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(fmt, @selector(isMultiChannel))) {
+            return YES;
+        }
+        if ([fmt respondsToSelector:@selector(codec)]) {
+            unsigned int codec = ((unsigned int (*)(id, SEL))objc_msgSend)(fmt, @selector(codec));
+            if (AMCFIsDolbyOrMultichannelCodec((FourCharCode)codec)) {
+                return YES;
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    return NO;
+}
+
+static id _Nullable AMCFBestStereoFormatFromMPItem(id _Nullable mpItem) {
+    if (!mpItem) {
+        return nil;
+    }
+    @try {
+        NSMutableArray *candidates = [NSMutableArray array];
+        if ([mpItem respondsToSelector:@selector(availableSortedFormats)]) {
+            NSArray *sorted = ((id (*)(id, SEL))objc_msgSend)(mpItem, @selector(availableSortedFormats));
+            if ([sorted isKindOfClass:[NSArray class]]) {
+                [candidates addObjectsFromArray:sorted];
+            }
+        }
+        if ([mpItem respondsToSelector:@selector(alternateFormats)]) {
+            NSArray *alts = ((id (*)(id, SEL))objc_msgSend)(mpItem, @selector(alternateFormats));
+            if ([alts isKindOfClass:[NSArray class]]) {
+                [candidates addObjectsFromArray:alts];
+            }
+        }
+        for (id fmt in candidates) {
+            if (!AMCFIsAudioFormatSpatial(fmt)) {
+                return fmt;
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    return nil;
+}
+
+static BOOL AMCFDetectSpatialAudioForItem(AVPlayerItem * _Nullable item, id _Nullable mpItem, BOOL * _Nullable outKnown) {
+    if (!item) {
+        if (outKnown) {
+            *outKnown = NO;
+        }
+        return NO;
+    }
+
+    if ([item respondsToSelector:@selector(allowedAudioSpatializationFormats)] &&
+        item.allowedAudioSpatializationFormats == AVAudioSpatializationFormatNone) {
+        if (outKnown) {
+            *outKnown = YES;
+        }
+        return NO;
+    }
+
+    @try {
+        if ([item respondsToSelector:@selector(isRenderingSpatialAudio)] && [item isRenderingSpatialAudio]) {
+            if (outKnown) {
+                *outKnown = YES;
+            }
+            return YES;
+        }
+    } @catch (NSException *exception) {
+    }
+
+    AVAsset *asset = item.asset;
+    if (asset && [asset statusOfValueForKey:@"tracks" error:NULL] == AVKeyValueStatusLoaded) {
+        for (AVAssetTrack *track in asset.tracks) {
+            if ([track.mediaType isEqualToString:AVMediaTypeAudio]) {
+                id descObj = track.formatDescriptions.firstObject;
+                if (descObj) {
+                    CMFormatDescriptionRef desc = (__bridge CMFormatDescriptionRef)descObj;
+                    FourCharCode subType = CMFormatDescriptionGetMediaSubType(desc);
+                    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc);
+                    BOOL trackIsSpatial = AMCFIsDolbyOrMultichannelCodec(subType) || (asbd != NULL && asbd->mChannelsPerFrame > 2);
+                    if (trackIsSpatial) {
+                        if (outKnown) {
+                            *outKnown = YES;
+                        }
+                        return YES;
+                    }
+                    if (!AMCFIsItemStreaming(item)) {
+                        if (outKnown) {
+                            *outKnown = YES;
+                        }
+                        return NO;
+                    }
+                }
+            }
+        }
+    }
+
+    if (mpItem) {
+        @try {
+            if ([mpItem respondsToSelector:@selector(activeFormat)]) {
+                id activeFmt = ((id (*)(id, SEL))objc_msgSend)(mpItem, @selector(activeFormat));
+                if (activeFmt) {
+                    if (outKnown) {
+                        *outKnown = YES;
+                    }
+                    return AMCFIsAudioFormatSpatial(activeFmt);
+                }
+            }
+            if ([mpItem respondsToSelector:@selector(preferredFormat)]) {
+                id prefFmt = ((id (*)(id, SEL))objc_msgSend)(mpItem, @selector(preferredFormat));
+                if (prefFmt) {
+                    if (outKnown) {
+                        *outKnown = YES;
+                    }
+                    return AMCFIsAudioFormatSpatial(prefFmt);
+                }
+            }
+            if ([mpItem respondsToSelector:@selector(preferredAudioAssetTypeSelection)]) {
+                id selObj = ((id (*)(id, SEL))objc_msgSend)(mpItem, @selector(preferredAudioAssetTypeSelection));
+                if (selObj && [selObj respondsToSelector:@selector(format)]) {
+                    id selFmt = ((id (*)(id, SEL))objc_msgSend)(selObj, @selector(format));
+                    if (selFmt) {
+                        if (outKnown) {
+                            *outKnown = YES;
+                        }
+                        return AMCFIsAudioFormatSpatial(selFmt);
+                    }
+                }
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+
+    if (item.status == AVPlayerItemStatusReadyToPlay) {
+        if (outKnown) {
+            *outKnown = YES;
+        }
+        return NO;
+    }
+
+    if (outKnown) {
+        *outKnown = NO;
+    }
+    return NO;
+}
+
+static NSString *AMCFSpatialTagForTrack(BOOL known, BOOL isSpatial) {
+    if (!known) {
+        return @"?";
+    }
+    return isSpatial ? @"YES" : @"NO";
 }
 
 static double AMCFLoadedBufferDuration(AVPlayerItem *item) {
@@ -412,6 +620,11 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
     double _lastIncomingLyricStart;
     double _lastScheduledAdvanceSeconds;
     NSString *_lastMechanismSummary;
+    BOOL _lastOutgoingSpatial;
+    BOOL _lastOutgoingSpatialKnown;
+    BOOL _lastIncomingSpatial;
+    BOOL _lastIncomingSpatialKnown;
+    BOOL _tweakLockedSampleRate;
 
     dispatch_queue_t _tailQueue;
     AVPlayer *_tailPlayer;
@@ -475,13 +688,14 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
                    name:AVPlayerItemDidPlayToEndTimeNotification
                  object:nil];
 
-        [self appendLog:[NSString stringWithFormat:@"init enabled=%d mode=%ld manual=%.1fs autoMax=%.1fs autoDefault=%.1fs curve=%ld",
+        [self appendLog:[NSString stringWithFormat:@"init enabled=%d mode=%ld manual=%.1fs autoMax=%.1fs autoDefault=%.1fs curve=%ld atmos=%ld",
                          _settings.enabled,
                          (long)_settings.mode,
                          _settings.manualSeconds,
                          _settings.autoMaxSeconds,
                          _settings.autoDefaultSeconds,
-                         (long)_settings.curveStyle]
+                         (long)_settings.curveStyle,
+                         (long)_settings.atmosPolicy]
                   force:YES];
     }
     return self;
@@ -540,15 +754,22 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
 - (void)reloadSettings {
     dispatch_async(dispatch_get_main_queue(), ^{
         self->_settings = AMCFLoadSettingsState();
-        [self appendLog:[NSString stringWithFormat:@"prefs reloaded enabled=%d mode=%ld manual=%.1fs autoMax=%.1fs autoDefault=%.1fs curve=%ld skipAlbum=%d",
+        [self appendLog:[NSString stringWithFormat:@"prefs reloaded enabled=%d mode=%ld manual=%.1fs autoMax=%.1fs autoDefault=%.1fs curve=%ld atmos=%ld skipAlbum=%d",
                          self->_settings.enabled,
                          (long)self->_settings.mode,
                          self->_settings.manualSeconds,
                          self->_settings.autoMaxSeconds,
                          self->_settings.autoDefaultSeconds,
                          (long)self->_settings.curveStyle,
+                         (long)self->_settings.atmosPolicy,
                          self->_settings.skipSameAlbumSequential]
                   force:YES];
+        self->_lastLoggedPairKey = nil;
+        for (AVQueuePlayer *player in [self->_players allObjects]) {
+            for (AVPlayerItem *it in player.items) {
+                AMCFGetItemState(it).trackInfoDirty = YES;
+            }
+        }
         [self evaluateAllPlayersForReason:@"prefs-changed"];
         [self writeStatusSnapshotNow];
     });
@@ -973,17 +1194,27 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
     [_cacheLock unlock];
 
     double liveDuration = [self resolvedDurationForPlayerItem:item mpItem:mpItem];
+    BOOL liveSpatialKnown = NO;
+    BOOL liveSpatial = AMCFDetectSpatialAudioForItem(item, mpItem, &liveSpatialKnown);
     if (itemState.cachedTrackInfo && !itemState.trackInfoDirty &&
         fabs(liveDuration - itemState.cachedTrackDuration) < 0.5) {
         if (itemState.cachedTrackInfo.lastLyricEnd > 0.0 ||
             [self cachedLyricBoundsForTitle:itemState.cachedTrackInfo.title
                                      artist:itemState.cachedTrackInfo.artist] == nil) {
+            if (itemState.cachedTrackInfo.isSpatialAudio != liveSpatial ||
+                itemState.cachedTrackInfo.spatialMetadataKnown != liveSpatialKnown) {
+                itemState.cachedTrackInfo.isSpatialAudio = liveSpatial;
+                itemState.cachedTrackInfo.spatialMetadataKnown = liveSpatialKnown;
+                _lastLoggedPairKey = nil;
+            }
             return itemState.cachedTrackInfo;
         }
     }
 
     AMCFTrackInfo *info = [[AMCFTrackInfo alloc] init];
     info.duration = liveDuration;
+    info.isSpatialAudio = liveSpatial;
+    info.spatialMetadataKnown = liveSpatialKnown;
 
     if (mpItem) {
         @try {
@@ -1383,6 +1614,10 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
             audioSession = nil;
         }
     }
+    BOOL hasOutgoingSpatialMask = [outgoing respondsToSelector:@selector(allowedAudioSpatializationFormats)];
+    AVAudioSpatializationFormats outgoingSpatialMask = hasOutgoingSpatialMask
+        ? outgoing.allowedAudioSpatializationFormats
+        : AVAudioSpatializationFormatMultichannel;
 
     __weak typeof(self) weakSelf = self;
     dispatch_async(_tailQueue, ^{
@@ -1409,6 +1644,12 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
 
         @try {
             copyItem.forwardPlaybackEndTime = kCMTimeInvalid;
+            if (hasOutgoingSpatialMask && [copyItem respondsToSelector:@selector(setAllowedAudioSpatializationFormats:)]) {
+                copyItem.allowedAudioSpatializationFormats = outgoingSpatialMask;
+            }
+            if ([copyItem respondsToSelector:@selector(setAutoSwitchAtmosStreamVariants:)]) {
+                [copyItem setAutoSwitchAtmosStreamVariants:NO];
+            }
             AVMutableAudioMix *tailMix = [AVMutableAudioMix audioMix];
             AVMutableAudioMixInputParameters *tailParams = [AVMutableAudioMixInputParameters audioMixInputParameters];
             [strongSelf appendRampForStyle:curveStyle
@@ -1687,14 +1928,160 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
     }
 }
 
+- (void)restoreSpatialDefaultsOnItem:(nullable AVPlayerItem *)item
+                  restoreVariantSwitch:(BOOL)restoreVariant
+                         restoreBuffer:(BOOL)restoreBuffer {
+    if (!item) {
+        return;
+    }
+    AMCFItemState *state = AMCFGetItemState(item);
+    if (state.tweakOverrodeSpatialization) {
+        if ([item respondsToSelector:@selector(setAllowedAudioSpatializationFormats:)]) {
+            @try {
+                item.allowedAudioSpatializationFormats = state.savedSpatializationFormats;
+            } @catch (NSException *exception) {
+            }
+        }
+        state.tweakOverrodeSpatialization = NO;
+        state.trackInfoDirty = YES;
+    }
+    if (restoreVariant && state.tweakDisabledAtmosVariantSwitch) {
+        if ([item respondsToSelector:@selector(setAutoSwitchAtmosStreamVariants:)]) {
+            @try {
+                [item setAutoSwitchAtmosStreamVariants:YES];
+            } @catch (NSException *exception) {
+            }
+        }
+        state.tweakDisabledAtmosVariantSwitch = NO;
+    }
+    if (restoreBuffer && state.tweakBoostedForwardBuffer) {
+        if ([item respondsToSelector:@selector(setPreferredForwardBufferDuration:)]) {
+            @try {
+                item.preferredForwardBufferDuration = state.savedForwardBufferDuration;
+            } @catch (NSException *exception) {
+            }
+        }
+        state.tweakBoostedForwardBuffer = NO;
+    }
+}
+
+- (void)applyAtmosPolicyBaseToPlayer:(AVQueuePlayer *)player
+                            outgoing:(nullable AVPlayerItem *)outgoing
+                            incoming:(nullable AVPlayerItem *)incoming {
+    if (!player) {
+        return;
+    }
+    AMCFPlayerState *pState = AMCFGetPlayerState(player);
+    AMCFAtmosPolicy policy = _settings.atmosPolicy;
+    NSArray<AVPlayerItem *> *items = player.items;
+
+    if (policy == AMCFAtmosPolicyForceStereo) {
+        _tweakLockedSampleRate = NO;
+        for (AVPlayerItem *it in items) {
+            AMCFItemState *st = AMCFGetItemState(it);
+            if (!st.tweakOverrodeSpatialization &&
+                [it respondsToSelector:@selector(allowedAudioSpatializationFormats)] &&
+                [it respondsToSelector:@selector(setAllowedAudioSpatializationFormats:)]) {
+                @try {
+                    st.savedSpatializationFormats = it.allowedAudioSpatializationFormats;
+                    it.allowedAudioSpatializationFormats = AVAudioSpatializationFormatNone;
+                    st.tweakOverrodeSpatialization = YES;
+                    st.trackInfoDirty = YES;
+                } @catch (NSException *exception) {
+                }
+            }
+            if (!st.tweakDisabledAtmosVariantSwitch &&
+                [it respondsToSelector:@selector(setAutoSwitchAtmosStreamVariants:)]) {
+                @try {
+                    [it setAutoSwitchAtmosStreamVariants:NO];
+                    st.tweakDisabledAtmosVariantSwitch = YES;
+                } @catch (NSException *exception) {
+                }
+            }
+            if (it != player.currentItem && !st.tweakConfiguredStereoFormat) {
+                [_cacheLock lock];
+                id mpItem = [_playerItemToMPItem objectForKey:it];
+                [_cacheLock unlock];
+                if (mpItem && [mpItem respondsToSelector:@selector(configureAVPlayerItemWithAudioFormat:forceSpatial:)]) {
+                    st.tweakConfiguredStereoFormat = YES;
+                    id curFmt = nil;
+                    @try {
+                        if ([mpItem respondsToSelector:@selector(preferredFormat)]) {
+                            curFmt = ((id (*)(id, SEL))objc_msgSend)(mpItem, @selector(preferredFormat));
+                        }
+                        if (!curFmt && [mpItem respondsToSelector:@selector(preferredAudioAssetTypeSelection)]) {
+                            id selObj = ((id (*)(id, SEL))objc_msgSend)(mpItem, @selector(preferredAudioAssetTypeSelection));
+                            if (selObj && [selObj respondsToSelector:@selector(format)]) {
+                                curFmt = ((id (*)(id, SEL))objc_msgSend)(selObj, @selector(format));
+                            }
+                        }
+                    } @catch (NSException *exception) {
+                        curFmt = nil;
+                    }
+                    if (curFmt && AMCFIsAudioFormatSpatial(curFmt)) {
+                        id stereoFmt = AMCFBestStereoFormatFromMPItem(mpItem);
+                        if (stereoFmt) {
+                            @try {
+                                [mpItem configureAVPlayerItemWithAudioFormat:stereoFmt forceSpatial:NO];
+                                NSString *title = [mpItem respondsToSelector:@selector(mainTitle)] ? ([mpItem mainTitle] ?: @"-") : @"-";
+                                [self appendLog:[NSString stringWithFormat:@"ATMOS_FORCE_STEREO item=«%@»", title] force:YES];
+                                st.trackInfoDirty = YES;
+                            } @catch (NSException *exception) {
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (policy == AMCFAtmosPolicyOptimizeKeep) {
+        for (AVPlayerItem *it in items) {
+            AMCFItemState *st = AMCFGetItemState(it);
+            BOOL canRestoreVariant = (it != incoming) && (!pState.isOverlapping || st.introFadeCleared);
+            [self restoreSpatialDefaultsOnItem:it restoreVariantSwitch:canRestoreVariant restoreBuffer:NO];
+        }
+        if (!_tweakLockedSampleRate) {
+            _tweakLockedSampleRate = YES;
+            @try {
+                [[AVAudioSession sharedInstance] setPreferredSampleRate:48000.0 error:NULL];
+                [self appendLog:@"ATMOS_OPT locked preferredSampleRate=48000Hz" force:YES];
+            } @catch (NSException *exception) {
+            }
+        }
+        if (incoming && AMCFIsItemStreaming(incoming)) {
+            AMCFItemState *inState = AMCFGetItemState(incoming);
+            if (!inState.tweakBoostedForwardBuffer &&
+                [incoming respondsToSelector:@selector(preferredForwardBufferDuration)] &&
+                [incoming respondsToSelector:@selector(setPreferredForwardBufferDuration:)]) {
+                @try {
+                    inState.savedForwardBufferDuration = incoming.preferredForwardBufferDuration;
+                    incoming.preferredForwardBufferDuration = MAX(inState.savedForwardBufferDuration, 12.0);
+                    inState.tweakBoostedForwardBuffer = YES;
+                } @catch (NSException *exception) {
+                }
+            }
+        }
+        return;
+    }
+
+    _tweakLockedSampleRate = NO;
+    for (AVPlayerItem *it in items) {
+        [self restoreSpatialDefaultsOnItem:it restoreVariantSwitch:YES restoreBuffer:YES];
+    }
+}
+
 - (void)clearManagedMixAndAdvanceForPlayer:(AVQueuePlayer *)player {
     [self stopTailPlayerForReason:@"clear-all"];
+    _tweakLockedSampleRate = NO;
     AMCFPlayerState *pState = AMCFGetPlayerState(player);
     pState.expectingEarlyAdvance = NO;
     pState.isOverlapping = NO;
     for (AVPlayerItem *item in player.items) {
         [self applyAdvanceCMTime:kCMTimeInvalid toItem:item];
         [self applyManagedForwardEndTime:kCMTimeInvalid toItem:item];
+        [self restoreSpatialDefaultsOnItem:item restoreVariantSwitch:YES restoreBuffer:YES];
         AMCFItemState *state = AMCFGetItemState(item);
         state.introFadeDuration = 0.0;
         state.introFadeCleared = YES;
@@ -1753,6 +2140,8 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
     AVPlayerItem *outgoing = items[0];
     AVPlayerItem *incoming = items.count > 1 ? items[1] : nil;
 
+    [self applyAtmosPolicyBaseToPlayer:player outgoing:outgoing incoming:incoming];
+
     AMCFItemState *outgoingState = AMCFGetItemState(outgoing);
     if (pState.isOverlapping && outgoingState.introFadeDuration > 0.0 && !outgoingState.introFadeCleared) {
         double curSec = CMTimeGetSeconds(outgoing.currentTime);
@@ -1780,21 +2169,43 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
     _lastIncomingDuration = inInfo.duration;
     _lastOutgoingLyricEnd = outInfo.lastLyricEnd;
     _lastIncomingLyricStart = inInfo.firstLyricStart;
+    _lastOutgoingSpatial = outInfo.isSpatialAudio;
+    _lastOutgoingSpatialKnown = outInfo.spatialMetadataKnown;
+    _lastIncomingSpatial = inInfo ? inInfo.isSpatialAudio : NO;
+    _lastIncomingSpatialKnown = inInfo ? inInfo.spatialMetadataKnown : NO;
     _lastPlan = plan;
 
     BOOL nativeCanOverlap = (outgoing && incoming) &&
         [player respondsToSelector:@selector(canOverlapPlaybackFromPlayerItem:toPlayerItem:)] &&
         [player canOverlapPlaybackFromPlayerItem:outgoing toPlayerItem:incoming];
 
+    if (_settings.atmosPolicy == AMCFAtmosPolicyOptimizeKeep &&
+        plan.enabled && outgoing && incoming && outInfo.duration > plan.duration + 0.5) {
+        double advanceSec = outInfo.duration - plan.duration;
+        double curSec = CMTimeGetSeconds(outgoing.currentTime);
+        if (isfinite(curSec) && curSec >= advanceSec - 8.0) {
+            AMCFItemState *inState = AMCFGetItemState(incoming);
+            if (!inState.tweakDisabledAtmosVariantSwitch &&
+                [incoming respondsToSelector:@selector(setAutoSwitchAtmosStreamVariants:)]) {
+                @try {
+                    [incoming setAutoSwitchAtmosStreamVariants:NO];
+                    inState.tweakDisabledAtmosVariantSwitch = YES;
+                } @catch (NSException *exception) {
+                }
+            }
+        }
+    }
+
     if (outgoing && incoming) {
         NSString *pairKey = [NSString stringWithFormat:@"%p->%p", outgoing, incoming];
         if (![_lastLoggedPairKey isEqualToString:pairKey]) {
             _lastLoggedPairKey = pairKey;
             double pairSched = plan.enabled ? MAX(0.0, outInfo.duration - plan.duration) : 0.0;
-            [self appendLog:[NSString stringWithFormat:@"PAIR out=«%@»(dur=%.1fs,stream=%d,fmt=%@,buf=%.1fs) -> in=«%@»(dur=%.1fs,stream=%d,fmt=%@,status=%ld,buf=%.1fs) | nativeCanOverlap=%d | plan=%.1fs@%.1fs | reason=%@ outLyricEnd=%.1fs inLyricStart=%.1fs",
-                             _lastOutgoingTitle, outInfo.duration, AMCFIsItemStreaming(outgoing), AMCFAudioFormatTag(outgoing), AMCFLoadedBufferDuration(outgoing),
-                             _lastIncomingTitle, inInfo.duration, AMCFIsItemStreaming(incoming), AMCFAudioFormatTag(incoming), (long)incoming.status, AMCFLoadedBufferDuration(incoming),
+            [self appendLog:[NSString stringWithFormat:@"PAIR out=«%@»(dur=%.1fs,stream=%d,fmt=%@,spatial=%@,buf=%.1fs) -> in=«%@»(dur=%.1fs,stream=%d,fmt=%@,spatial=%@,status=%ld,buf=%.1fs) | nativeCanOverlap=%d | atmos=%@ | plan=%.1fs@%.1fs | reason=%@ outLyricEnd=%.1fs inLyricStart=%.1fs",
+                             _lastOutgoingTitle, outInfo.duration, AMCFIsItemStreaming(outgoing), AMCFAudioFormatTag(outgoing), AMCFSpatialTagForTrack(outInfo.spatialMetadataKnown, outInfo.isSpatialAudio), AMCFLoadedBufferDuration(outgoing),
+                             _lastIncomingTitle, inInfo.duration, AMCFIsItemStreaming(incoming), AMCFAudioFormatTag(incoming), AMCFSpatialTagForTrack(inInfo.spatialMetadataKnown, inInfo.isSpatialAudio), (long)incoming.status, AMCFLoadedBufferDuration(incoming),
                              nativeCanOverlap,
+                             AMCFStringForAtmosPolicy(_settings.atmosPolicy),
                              plan.enabled ? plan.duration : 0.0,
                              pairSched,
                              plan.reason ?: @"unknown",
@@ -2010,7 +2421,11 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
     } else {
         _lastScheduledAdvanceSeconds = 0.0;
         _lastMechanismSummary = @"跳过";
-        _lastDecisionSummary = [NSString stringWithFormat:@"跳过 (%@)", plan.reason ?: @"unavailable"];
+        if ([plan.reason isEqualToString:@"atmos-stereo-mismatch"]) {
+            _lastDecisionSummary = @"跳过 (杜比全景声跨制式直切)";
+        } else {
+            _lastDecisionSummary = [NSString stringWithFormat:@"跳过 (%@)", plan.reason ?: @"unavailable"];
+        }
         [self applyAdvanceCMTime:kCMTimeInvalid toItem:outgoing];
         [self applyManagedForwardEndTime:kCMTimeInvalid toItem:outgoing];
         [self applyAudioMixToItem:outgoing
@@ -2213,20 +2628,21 @@ static AMCFPlayerState *AMCFGetPlayerState(AVQueuePlayer *player) {
     NSMutableString *out = [NSMutableString string];
     [out appendFormat:@"AMCrossfade %@ (%@)\n", AMCFModuleVersion, AMCFModuleBuildTimestamp()];
     [out appendFormat:@"seq=%.3f\n", [[NSDate date] timeIntervalSince1970]];
-    [out appendFormat:@"state=%@ | mode=%@ | curve=%@\n",
+    [out appendFormat:@"state=%@ | mode=%@ | curve=%@ | atmos=%@\n",
      cfg.enabled ? @"已启用" : @"已关闭",
      cfg.mode == AMCFCrossfadeModeAuto ? @"自动" : @"手动",
-     AMCFDisplayNameForCurveStyle(cfg.curveStyle)];
+     AMCFDisplayNameForCurveStyle(cfg.curveStyle),
+     AMCFDisplayNameForAtmosPolicy(cfg.atmosPolicy)];
     [out appendFormat:@"player=%p nativeOverlapAPI=%@ tailDRMBlocked=%@ queueItems=%lu\n",
      musicPlayer,
      supportsOverlap ? @"YES" : @"NO(iOS16)",
      _tailDRMBlocked ? @"YES" : @"NO",
      (unsigned long)musicPlayer.items.count];
     [out appendFormat:@"decision=%@\n", _lastDecisionSummary ?: @"等待切歌评估"];
-    [out appendFormat:@"outgoing=«%@» (dur=%.1fs, lyricEnd=%.1fs, advanceAt=%.1fs)\n",
-     _lastOutgoingTitle ?: @"-", _lastOutgoingDuration, _lastOutgoingLyricEnd, _lastScheduledAdvanceSeconds];
-    [out appendFormat:@"incoming=«%@» (dur=%.1fs, lyricStart=%.1fs)\n",
-     _lastIncomingTitle ?: @"-", _lastIncomingDuration, _lastIncomingLyricStart];
+    [out appendFormat:@"outgoing=«%@» (dur=%.1fs, spatial=%@, lyricEnd=%.1fs, advanceAt=%.1fs)\n",
+     _lastOutgoingTitle ?: @"-", _lastOutgoingDuration, AMCFSpatialTagForTrack(_lastOutgoingSpatialKnown, _lastOutgoingSpatial), _lastOutgoingLyricEnd, _lastScheduledAdvanceSeconds];
+    [out appendFormat:@"incoming=«%@» (dur=%.1fs, spatial=%@, lyricStart=%.1fs)\n",
+     _lastIncomingTitle ?: @"-", _lastIncomingDuration, AMCFSpatialTagForTrack(_lastIncomingSpatialKnown, _lastIncomingSpatial), _lastIncomingLyricStart];
 
     if (logsCopy.count > 0) {
         [out appendString:@"\n--- Recent Events ---\n"];

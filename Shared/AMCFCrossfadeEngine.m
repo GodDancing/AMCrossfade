@@ -26,6 +26,7 @@
         _autoMaxSeconds = 8.0;
         _autoDefaultSeconds = 5.0;
         _curveStyle = AMCFCurveStyleEqualPower;
+        _atmosPolicy = AMCFAtmosPolicySkipMismatch;
         _skipSameAlbumSequential = YES;
         _debugLogging = NO;
     }
@@ -228,6 +229,12 @@ AMCFTransitionPlan *AMCFComputeTransitionPlan(AMCFTrackInfo * _Nullable outgoing
     if (cfg.skipSameAlbumSequential && !context.isShuffle &&
         AMCFShouldTreatAsSameAlbumSequential(outgoing, incoming)) {
         return AMCFDisabledPlan(cfg, @"same-album-sequential");
+    }
+
+    if (cfg.atmosPolicy == AMCFAtmosPolicySkipMismatch &&
+        outgoing.spatialMetadataKnown && incoming.spatialMetadataKnown &&
+        outgoing.isSpatialAudio != incoming.isSpatialAudio) {
+        return AMCFDisabledPlan(cfg, @"atmos-stereo-mismatch");
     }
 
     double maxAllowed = 60.0;

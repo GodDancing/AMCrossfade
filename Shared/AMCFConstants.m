@@ -2,14 +2,21 @@
 
 #include <sys/stat.h>
 
-#if __has_include(<roothide.h>)
+#if defined(AMCF_USE_ROOTHIDE)
+#if AMCF_USE_ROOTHIDE && __has_include(<roothide.h>)
+#import <roothide.h>
+#define AMCF_HAS_ROOTHIDE 1
+#else
+#define AMCF_HAS_ROOTHIDE 0
+#endif
+#elif __has_include(<roothide.h>)
 #import <roothide.h>
 #define AMCF_HAS_ROOTHIDE 1
 #else
 #define AMCF_HAS_ROOTHIDE 0
 #endif
 
-NSString * const AMCFModuleVersion = @"1.0.15";
+NSString * const AMCFModuleVersion = @"1.0.16";
 
 NSString *AMCFModuleBuildTimestamp(void) {
     return [NSString stringWithFormat:@"%s %s", __DATE__, __TIME__];
@@ -25,6 +32,7 @@ NSString * const AMCFKeyManualSeconds = @"ManualSeconds";
 NSString * const AMCFKeyAutoMaxSeconds = @"AutoMaxSeconds";
 NSString * const AMCFKeyAutoDefaultSeconds = @"AutoDefaultSeconds";
 NSString * const AMCFKeyCurveStyle = @"CurveStyle";
+NSString * const AMCFKeyAtmosPolicy = @"AtmosPolicy";
 NSString * const AMCFKeySkipSameAlbumSequential = @"SkipSameAlbumSequential";
 NSString * const AMCFKeyDebugLogging = @"DebugLogging";
 
@@ -35,6 +43,10 @@ NSString * const AMCFCurveEqualPowerValue = @"equal_power";
 NSString * const AMCFCurveLogExpValue = @"log_exp";
 NSString * const AMCFCurveSCurveValue = @"s_curve";
 NSString * const AMCFCurveLinearValue = @"linear";
+
+NSString * const AMCFAtmosSkipMismatchValue = @"skip_mismatch";
+NSString * const AMCFAtmosOptimizeKeepValue = @"optimize_keep";
+NSString * const AMCFAtmosForceStereoValue = @"force_stereo";
 
 NSString * const AMCFPrefsChangedNotification = @"com.goddancing.amcrossfade.prefsChanged";
 NSString * const AMCFRequestStatusNotification = @"com.goddancing.amcrossfade.requestStatus";
@@ -195,6 +207,43 @@ NSString *AMCFDisplayNameForCurveStyle(AMCFCurveStyle style) {
     return @"等功率平滑 (macOS 原生)";
 }
 
+NSString *AMCFStringForAtmosPolicy(AMCFAtmosPolicy policy) {
+    switch (policy) {
+        case AMCFAtmosPolicySkipMismatch:
+            return AMCFAtmosSkipMismatchValue;
+        case AMCFAtmosPolicyOptimizeKeep:
+            return AMCFAtmosOptimizeKeepValue;
+        case AMCFAtmosPolicyForceStereo:
+            return AMCFAtmosForceStereoValue;
+    }
+    return AMCFAtmosSkipMismatchValue;
+}
+
+AMCFAtmosPolicy AMCFAtmosPolicyFromString(NSString * _Nullable value) {
+    if (![value isKindOfClass:[NSString class]]) {
+        return AMCFAtmosPolicySkipMismatch;
+    }
+    if ([value isEqualToString:AMCFAtmosOptimizeKeepValue]) {
+        return AMCFAtmosPolicyOptimizeKeep;
+    }
+    if ([value isEqualToString:AMCFAtmosForceStereoValue]) {
+        return AMCFAtmosPolicyForceStereo;
+    }
+    return AMCFAtmosPolicySkipMismatch;
+}
+
+NSString *AMCFDisplayNameForAtmosPolicy(AMCFAtmosPolicy policy) {
+    switch (policy) {
+        case AMCFAtmosPolicySkipMismatch:
+            return @"跳过渐变-立体声切换杜比时（保音质）";
+        case AMCFAtmosPolicyOptimizeKeep:
+            return @"强制渐变-重采样到48khz";
+        case AMCFAtmosPolicyForceStereo:
+            return @"强制渐变-关闭杜比全景声和空间音频效果";
+    }
+    return @"跳过渐变-立体声切换杜比时（保音质）";
+}
+
 AMCFSettingsState *AMCFLoadSettingsState(void) {
     AMCFSettingsState *settings = [[AMCFSettingsState alloc] init];
     NSDictionary<NSString *, id> *prefs = AMCFReadPreferencesDictionary();
@@ -227,6 +276,7 @@ AMCFSettingsState *AMCFLoadSettingsState(void) {
     }
 
     settings.curveStyle = AMCFCurveStyleFromString(prefs[AMCFKeyCurveStyle]);
+    settings.atmosPolicy = AMCFAtmosPolicyFromString(prefs[AMCFKeyAtmosPolicy]);
 
     id skipAlbumVal = prefs[AMCFKeySkipSameAlbumSequential];
     if ([skipAlbumVal respondsToSelector:@selector(boolValue)]) {

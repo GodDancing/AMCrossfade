@@ -142,7 +142,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>「等功率平滑」在支持原生 EqualPower 曲线的设备上由 FigPlaybackItem 直接驱动；当顺序播放同一张专辑且曲目号紧邻时自动跳过交叉以保持 Gapless 无缝听感。</string>
+			<string>「等功率平滑」在支持原生 EqualPower 曲线的设备上由 FigPlaybackItem 直接驱动；「杜比全景声策略」用于解决立体声与杜比全景声切换时的声道/采样率重配卡顿；同专辑曲目紧邻顺序播放时可自动跳过交叉以保持 Gapless 无缝听感。</string>
 			<key>id</key>
 			<string>AMCFGroupAdvanced</string>
 			<key>label</key>
@@ -176,6 +176,34 @@
 				<string>log_exp</string>
 				<string>s_curve</string>
 				<string>linear</string>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<string>skip_mismatch</string>
+			<key>defaults</key>
+			<string>com.goddancing.amcrossfadepref</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>id</key>
+			<string>AMCFAtmosPolicy</string>
+			<key>key</key>
+			<string>AtmosPolicy</string>
+			<key>label</key>
+			<string>杜比全景声策略</string>
+			<key>validTitles</key>
+			<array>
+				<string>跳过渐变-立体声切换杜比时（保音质）</string>
+				<string>强制渐变-重采样到48khz</string>
+				<string>强制渐变-关闭杜比全景声和空间音频效果</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<string>skip_mismatch</string>
+				<string>optimize_keep</string>
+				<string>force_stereo</string>
 			</array>
 		</dict>
 		<dict>

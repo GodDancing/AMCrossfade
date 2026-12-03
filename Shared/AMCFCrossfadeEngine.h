@@ -15,6 +15,12 @@ typedef NS_ENUM(NSInteger, AMCFCurveStyle) {
     AMCFCurveStyleLinear = 3,
 };
 
+typedef NS_ENUM(NSInteger, AMCFAtmosPolicy) {
+    AMCFAtmosPolicySkipMismatch = 0,
+    AMCFAtmosPolicyOptimizeKeep = 1,
+    AMCFAtmosPolicyForceStereo = 2,
+};
+
 typedef struct {
     float startVolume;
     float endVolume;
@@ -32,6 +38,8 @@ typedef struct {
 @property (nonatomic, assign) double duration;
 @property (nonatomic, assign) double firstLyricStart;
 @property (nonatomic, assign) double lastLyricEnd;
+@property (nonatomic, assign) BOOL isSpatialAudio;
+@property (nonatomic, assign) BOOL spatialMetadataKnown;
 @end
 
 @interface AMCFSettingsState : NSObject
@@ -41,6 +49,7 @@ typedef struct {
 @property (nonatomic, assign) double autoMaxSeconds;
 @property (nonatomic, assign) double autoDefaultSeconds;
 @property (nonatomic, assign) AMCFCurveStyle curveStyle;
+@property (nonatomic, assign) AMCFAtmosPolicy atmosPolicy;
 @property (nonatomic, assign) BOOL skipSameAlbumSequential;
 @property (nonatomic, assign) BOOL debugLogging;
 @end

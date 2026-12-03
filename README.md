@@ -6,11 +6,11 @@
 
 ![platform](https://img.shields.io/badge/platform-iOS%2016.5-2f6f9f)
 ![arch](https://img.shields.io/badge/arch-arm64%20%7C%20arm64e-2f6f9f)
-![jailbreak](https://img.shields.io/badge/jailbreak-roothide-4f7f5f)
-![version](https://img.shields.io/badge/version-1.0.15-7a5c9e)
+![jailbreak](https://img.shields.io/badge/jailbreak-roothide%20%7C%20rootless-4f7f5f)
+![version](https://img.shields.io/badge/version-1.0.16-7a5c9e)
 ![license](https://img.shields.io/badge/license-GPL--3.0-2f6f9f)
 
-**Apple Music 交叉渐入渐出模块**：将高版本系统的交叉渐入渐出（Crossfade）功能移植至 iOS 16.5（roothide 越狱环境）原生 Apple Music（`com.apple.Music`），支持**自动分析**与**手动模式**，并提供**四种切歌渐变曲线**，带来顺滑自然的连续听歌体验。
+**Apple Music 交叉渐入渐出模块**：将高版本系统的交叉渐入渐出（Crossfade）功能移植至 iOS 16.5（支持 **roothide** 与 **rootless** 越狱环境）原生 Apple Music（`com.apple.Music`），支持**自动分析**与**手动模式**，并提供**四种切歌渐变曲线**，带来顺滑自然的连续听歌体验。
 
 ---
 
@@ -38,7 +38,7 @@
 - **启用交叉渐入渐出**：总开关，实时通知 Apple Music 生效。
 - **交叉渐入渐出模式**：在 `自动 (智能)` 与 `手动 (固定)` 之间切换。
 - **过渡时长配置**：分别调节手动固定秒数，以及自动模式的上限与基准时长。
-- **混音曲线与衔接策略**：切换四种渐变曲线风格、开启/关闭同专辑顺序连播自动跳过。
+- **混音曲线与衔接策略**：切换四种渐变曲线风格、配置**杜比全景声策略**（跳过渐变 / 重采样到 48kHz / 强制立体声），以及开启/关闭同专辑顺序连播自动跳过。
 - **运行状态与诊断**：查看当前播放条目的交叉计算结果、手动刷新状态回执、一键复制诊断日志、开启详细日志及重置默认设置。
 
 ---
@@ -47,12 +47,12 @@
 
 | 项目 | 说明 |
 | --- | --- |
-| 验证环境 | iOS 16.5，roothide |
+| 验证环境 | iOS 16.5，roothide / rootless |
 | 最低部署版本 | iOS 14.0 |
 | 支持架构 | `arm64`、`arm64e` |
 | 注入目标 | Apple Music (`com.apple.Music`) |
 | 包 ID | `com.goddancing.amcrossfade` |
-| 当前版本 | `1.0.15` |
+| 当前版本 | `1.0.16` |
 | 开源协议 | GPL-3.0 |
 
 ---
@@ -90,10 +90,15 @@ make \
 
 ```sh
 ./setup.sh
+
+# 打包 roothide 版本（默认）
 make clean package
+
+# 打包 rootless 版本
+make THEOS_PACKAGE_SCHEME=rootless clean package
 ```
 
-编译完成后，生成的 `.deb` 安装包位于 `packages/` 目录（`Architecture: iphoneos-arm64e`）。
+编译完成后，生成的 `.deb` 安装包位于 `packages/` 目录（`roothide` 为 `iphoneos-arm64e`，`rootless` 为 `iphoneos-arm64`）。
 
 ### 3. 本地单元测试
 

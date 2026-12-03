@@ -297,6 +297,71 @@ static void TestTransitionPlans(void) {
                    "curve string roundtrip");
 }
 
+static void TestAtmosPolicies(void) {
+    AMCFAssertTrue(AMCFAtmosPolicyFromString(nil) == AMCFAtmosPolicySkipMismatch, "nil atmos policy -> default skip_mismatch");
+    AMCFAssertTrue(AMCFAtmosPolicyFromString(@"unknown") == AMCFAtmosPolicySkipMismatch, "unknown atmos policy -> default skip_mismatch");
+    AMCFAssertTrue(AMCFAtmosPolicyFromString(AMCFStringForAtmosPolicy(AMCFAtmosPolicySkipMismatch)) == AMCFAtmosPolicySkipMismatch,
+                   "skip_mismatch roundtrip");
+    AMCFAssertTrue(AMCFAtmosPolicyFromString(AMCFStringForAtmosPolicy(AMCFAtmosPolicyOptimizeKeep)) == AMCFAtmosPolicyOptimizeKeep,
+                   "optimize_keep roundtrip");
+    AMCFAssertTrue(AMCFAtmosPolicyFromString(AMCFStringForAtmosPolicy(AMCFAtmosPolicyForceStereo)) == AMCFAtmosPolicyForceStereo,
+                   "force_stereo roundtrip");
+
+    AMCFSettingsState *cfg = [[AMCFSettingsState alloc] init];
+    AMCFAssertTrue(cfg.atmosPolicy == AMCFAtmosPolicySkipMismatch, "default settings atmosPolicy is skip_mismatch");
+    cfg.mode = AMCFCrossfadeModeAuto;
+    cfg.autoDefaultSeconds = 5.0;
+    cfg.autoMaxSeconds = 10.0;
+
+    AMCFPlaybackContext *ctx = [[AMCFPlaybackContext alloc] init];
+
+    AMCFTrackInfo *stereoOut = MakeTrack(@"StereoOut", @"A", @"a1", @"Alb1", 1, 1, 210.0, 5.0, 198.0);
+    stereoOut.isSpatialAudio = NO;
+    stereoOut.spatialMetadataKnown = YES;
+
+    AMCFTrackInfo *atmosIn = MakeTrack(@"AtmosIn", @"B", @"a2", @"Alb2", 1, 1, 220.0, 8.0, 210.0);
+    atmosIn.isSpatialAudio = YES;
+    atmosIn.spatialMetadataKnown = YES;
+
+    AMCFTrackInfo *atmosOut = MakeTrack(@"AtmosOut", @"C", @"a3", @"Alb3", 1, 1, 215.0, 6.0, 200.0);
+    atmosOut.isSpatialAudio = YES;
+    atmosOut.spatialMetadataKnown = YES;
+
+    AMCFTrackInfo *stereoIn = MakeTrack(@"StereoIn", @"D", @"a4", @"Alb4", 1, 1, 205.0, 5.0, 195.0);
+    stereoIn.isSpatialAudio = NO;
+    stereoIn.spatialMetadataKnown = YES;
+
+    AMCFTrackInfo *unknownIn = MakeTrack(@"UnknownIn", @"E", @"a5", @"Alb5", 1, 1, 205.0, 5.0, 195.0);
+    unknownIn.isSpatialAudio = NO;
+    unknownIn.spatialMetadataKnown = NO;
+
+    // Under skip_mismatch: Stereo -> Atmos and Atmos -> Stereo are skipped; matched formats & unknown still crossfade.
+    cfg.atmosPolicy = AMCFAtmosPolicySkipMismatch;
+    AMCFTransitionPlan *p = AMCFComputeTransitionPlan(stereoOut, atmosIn, ctx, cfg);
+    AMCFAssertTrue(!p.enabled && [p.reason isEqualToString:@"atmos-stereo-mismatch"], "skip_mismatch skips stereo -> atmos");
+
+    p = AMCFComputeTransitionPlan(atmosOut, stereoIn, ctx, cfg);
+    AMCFAssertTrue(!p.enabled && [p.reason isEqualToString:@"atmos-stereo-mismatch"], "skip_mismatch skips atmos -> stereo");
+
+    p = AMCFComputeTransitionPlan(stereoOut, stereoIn, ctx, cfg);
+    AMCFAssertTrue(p.enabled, "skip_mismatch allows stereo -> stereo");
+
+    p = AMCFComputeTransitionPlan(atmosOut, atmosIn, ctx, cfg);
+    AMCFAssertTrue(p.enabled, "skip_mismatch allows atmos -> atmos");
+
+    p = AMCFComputeTransitionPlan(stereoOut, unknownIn, ctx, cfg);
+    AMCFAssertTrue(p.enabled, "skip_mismatch does not false-skip when spatial metadata unknown");
+
+    // Under optimize_keep & force_stereo: mixed stereo <-> atmos stays enabled
+    cfg.atmosPolicy = AMCFAtmosPolicyOptimizeKeep;
+    p = AMCFComputeTransitionPlan(stereoOut, atmosIn, ctx, cfg);
+    AMCFAssertTrue(p.enabled, "optimize_keep keeps stereo -> atmos crossfade enabled");
+
+    cfg.atmosPolicy = AMCFAtmosPolicyForceStereo;
+    p = AMCFComputeTransitionPlan(atmosOut, stereoIn, ctx, cfg);
+    AMCFAssertTrue(p.enabled, "force_stereo keeps atmos -> stereo crossfade enabled");
+}
+
 static void TestAdvanceTimeCalculation(void) {
     CMTime tValid = AMCFComputeAdvanceTimeForOverlappedPlayback(258.9, 6.0);
     AMCFAssertTrue(CMTIME_IS_NUMERIC(tValid), "258.9s track with 6s crossfade yields numeric advanceTime");
@@ -321,6 +386,7 @@ int main(void) {
         TestTTMLBounds();
         TestSameAlbumSequential();
         TestTransitionPlans();
+        TestAtmosPolicies();
         TestAdvanceTimeCalculation();
         printf("All AMCrossfadeEngine unit tests passed!\n");
     }
